@@ -9,7 +9,7 @@ const store = {
   get(k) { try { return localStorage.getItem("teamhub." + k) || ""; } catch (e) { return ""; } },
   set(k, v) { try { v ? localStorage.setItem("teamhub." + k, v) : localStorage.removeItem("teamhub." + k); } catch (e) {} }
 };
-const S = { docs: { projects: [], calls: [], events: [], links: [], roles: [], sets: [] }, me: {}, sel: new Set(), shown: 150, late: false, repMode: "week", cf: { q: "", company: "", status: "" }, tab: "today", token: store.get("token"), user: store.get("user"), demo: null, tasks: [], comments: [], locks: {}, rules: [], recent: [], leaves: [], holidays: {}, leaveOk: false, meetings: [], meetOk: false, mrev: undefined, mf: { q: "", company: "", who: "", sort: "new" }, calMode: "all", year: "",
+const S = { docs: { projects: [], calls: [], events: [], links: [], roles: [], sets: [] }, me: {}, sel: new Set(), shown: 150, late: false, repMode: "week", cf: { q: "", company: "", status: "" }, tab: "today", token: store.get("token"), user: store.get("user"), demo: null, tasks: [], comments: [], locks: {}, rules: [], recent: [], leaves: [], holidays: {}, leaveOk: false, meetings: [], meetOk: false, g: null, since: "", pend: new Map(), fails: [], mf: { q: "", company: "", who: "", sort: "new" }, calMode: "all", year: "",
   config: { members: [], alias: {}, categories: [], companies: [], types: [], calendar: "" }, rev: undefined, busy: new Set(),
   scope: "mine", group: "week", f: { q: "", who: "", status: "", category: "", company: "", week: "", project: "" }, month: "", gcal: false, period: "all", rep: { week: "", who: "", by: "company", month: "" } };
 
@@ -67,29 +67,53 @@ async function api(action, data = {}) {
 }
 function sync(text, err) { const e = $("#sync"); e.textContent = text; e.classList.toggle("err", !!err); }
 let loading = null, polls = 0;
-function load(force, full) {
+const stamp = () => { const n = S.pend.size; sync(n ? `저장하는 중 ${n}건` : `${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준 ↻`); };
+/* full 이면 전체를, 아니면 지난번 이후 바뀐 것만 받음 */
+function load(full) {
   if (loading) return loading;
   loading = (async () => {
-    if (force) sync("불러오는 중");
-    const r = await api("load", { rev: S.rev, force: !!force, mrev: full ? undefined : S.mrev });
-    if (!r.ok) { sync("연결 안 됨 · 이전 내용 표시 중", true); if (force) toast(r.message, true); return false; }
-    if (!r.same) {
-      ["tasks", "comments", "locks", "rules", "recent", "config", "rev"].forEach(k => { S[k] = r[k]; });
-      S.tasks.forEach(t => { t.check ||= []; t.pins ||= []; t.project ||= ""; });
-      if (r.docs) S.docs = r.docs; if (r.me) S.me = r.me;
-      if (Array.isArray(r.meetings)) { S.meetings = r.meetings; S.mrev = r.mrev; S.meetOk = true; }
-      S.leaveOk = Array.isArray(r.leaves); S.leaves = r.leaves || []; S.holidays = r.holidays || {};
-      filters();
-      if (document.activeElement && document.activeElement.matches("#view input[type=search]")) { S.wait = true; lists(); }
-      else if (!force && document.activeElement && document.activeElement.matches("#view select, #view input")) S.wait = true;
-      else if (S.tab !== "report") render();
-    }
-    sync(`${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준 ↻`);
+    if (full && !S.pend.size) sync("불러오는 중");
+    const all = full || !S.g, r = await api("load", all ? { force: true } : { rev: S.rev, g: S.g, since: S.since });
+    if (!r.ok) { sync("연결 안 됨 · 이전 내용 표시 중", true); if (full) toast(r.message, true); return false; }
+    /* 기다리는 사이 내 저장이 먼저 반영됐으면 오래된 응답은 버림 */
+    if (r.same || (S.g && r.rev < S.rev)) { stamp(); return true; }
+    if (r.taskIds) { const m = new Map(S.tasks.map(t => [t.id, t])); r.taskNew.forEach(t => m.set(t.id, t)); r.tasks = r.taskIds.map(i => m.get(i)); if (r.tasks.some(t => !t)) { S.g = null; loading = null; return load(true); } }
+    ["tasks", "comments", "locks", "rules", "recent", "config", "leaves", "holidays", "docs", "me", "meetings"].forEach(k => { if (r[k] !== undefined) S[k] = r[k]; });
+    S.rev = r.rev; S.g = r.g || null; S.since = r.since || ""; S.meetOk = S.leaveOk = true;
+    S.tasks.forEach(t => { t.check ||= []; t.pins ||= []; t.project ||= ""; });
+    S.pend.forEach(p => p.apply());
+    filters();
+    if (document.activeElement && document.activeElement.matches("#view input[type=search]")) { S.wait = true; lists(); }
+    else if (document.activeElement && document.activeElement.matches("#view select, #view input")) S.wait = true;
+    else if (S.tab !== "report" || full) render();
+    stamp();
     return true;
   })().finally(() => { loading = null; });
   return loading;
 }
-async function reload() { if (loading) await loading; return load(true); }
+/* 저장 결과 반영: 그사이 다른 사람이 바꾼 것이 없으면 다시 받지 않음 */
+function settle(r) {
+  if (S.g && r.rev === S.rev + 1 && r.g) { S.rev = r.rev; S.g = r.g; return; }
+  if (r.rev > S.rev || !S.g) reload();
+}
+/* 화면에 먼저 반영(apply)하고 뒤에서 저장. 실패하면 되돌리고(undo) 쓰던 내용을 다시 열 수 있게 함 */
+function bg(id, { apply, undo, call, ok, retry, name }) {
+  const p = (async () => {
+    const run = { apply }; S.pend.set(id, run); apply(); filters(); render(); stamp();
+    const r = await call(); if (S.pend.get(id) === run) S.pend.delete(id);
+    if (r.ok) { ok && ok(r); settle(r); } else { undo(r); if (retry) failed(name, r, retry); else toast(r.message, true); reload(); }
+    filters(); if (!(document.activeElement && document.activeElement.matches("#view input, #view select"))) render(); else S.wait = true;
+    stamp(); return r;
+  })();
+  p.id = id; const e = S.pend.get(id); if (e) e.done = p; return p;
+}
+const settled = async id => { const p = S.pend.get(id); if (p && p.done) { toast("앞선 저장이 끝나는 대로 이어서 처리합니다."); await p.done; } };
+function failed(name, r, retry) {
+  if (!$("#dlg").open && r.code !== "auth") return retry(r);
+  S.fails.push({ name, r, retry }); failBar(); toast(`'${name}'을 저장하지 못했습니다.`, true);
+}
+function failBar() { const b = $("#fails"); b.hidden = !S.fails.length; b.innerHTML = S.fails.map((f, i) => `<div><span>저장하지 못함: ${esc(f.name)}</span><button class="btn ghost sm" data-fail="${i}">다시 열기</button></div>`).join(""); }
+async function reload() { if (loading) await loading; return load(false); }
 setInterval(() => { if (!document.hidden && !$("#app").hidden) load(++polls % 10 === 0); }, 30000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").hidden) load(); });
 
@@ -140,8 +164,9 @@ function firstPassword(l) {
 }
 async function enter() {
   $("#gate").innerHTML = `<div class="card gate"><p style="margin:0" role="status">업무를 불러오는 중입니다.</p></div>`;
-  S.rev = S.mrev = undefined;
-  if (!await reload()) {
+  S.rev = undefined; S.g = null;
+  if (loading) await loading; S.g = null;
+  if (!await load(true)) {
     if (S.token || S.demo) $("#gate").innerHTML = `<div class="card gate"><h1>불러오지 못했습니다</h1><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p><button class="btn main" data-act="retry">다시 시도</button></div>`;
     return;
   }
@@ -349,8 +374,9 @@ function weekOpts(cur) { const n = weekOf(today()); return options(uniq([cur, ..
 
 const projOpts = cur => `<option value="">선택 안 함</option>` + S.docs.projects.filter(p => p.status !== "완료" || p.id === cur).map(p => `<option value="${esc(p.id)}"${p.id === cur ? " selected" : ""}>${esc(p.title)}</option>`).join("");
 const ckRow = c => `<div class="ckr"><input type="checkbox"${c.d ? " checked" : ""} aria-label="완료"><input class="inp" maxlength="200" value="${esc(c.t)}" aria-label="체크리스트 항목"><button type="button" class="btn ghost sm" data-ckx>빼기</button></div>`;
-function editTask(t, preset = {}) {
-  const isNew = !t;
+function editTask(t, preset = {}, note = null) {
+  if (t && !note && S.pend.has(t.id)) { settled(t.id).then(() => { const x = S.tasks.find(y => y.id === t.id); if (x) editTask(x); }); return; }
+  const isNew = !t || (note && !t.version);
   t ||= { id: newId("t"), title: "", assignees: S.user && opts.who().includes(S.user) ? [S.user] : [], due: today(), status: "시작 전", category: "", company: "", type: "", week: weekOf(today()), locked: false, memo: "", files: ["", "", "", ""], project: "", check: [], pins: [], version: 0, ...preset };
   const wl = !!S.locks[t.week], ro = wl || t.locked;
   show(`${dh(isNew ? "새 업무" : "업무 상세")}<div class="${isNew ? "" : "edit"}"><form id="tf" class="db"><div id="terr"></div>${wl ? `<div class="msg warn">잠긴 주차의 업무입니다. 고치려면 업무 표의 [주차 잠금]에서 먼저 해제해 주세요.</div>` : t.locked ? `<div class="msg warn">잠긴 업무입니다. 고치려면 아래 '업무 잠금'을 해제하고 저장해 주세요.</div>` : ""}
@@ -382,35 +408,43 @@ function editTask(t, preset = {}) {
     if (!n.title) { err(`<div class="msg" role="alert">업무명을 입력해 주세요.</div>`); form.elements.title.focus(); return; }
     if (n.files.some(f => f && !/^https?:\/\//i.test(f))) return err(`<div class="msg" role="alert">첨부 링크는 https:// 로 시작하는 주소만 넣을 수 있습니다.</div>`);
     const draft = $("#ctext") && $("#ctext").value.trim();
-    b.disabled = true; b.textContent = "저장하는 중";
-    const r = await api("save", { task: n });
-    if (!b.isConnected) return;
-    b.disabled = false; b.textContent = "저장";
-    if (r.ok || (r.code === "conflict" && same(r.task, n))) {
-      put(r.task); render(); toast(isNew ? "업무를 등록했습니다." : "업무를 저장했습니다."); reload();
-      if (draft) { editTask(r.task); $("#ctext").value = draft; toast("작성 중인 댓글은 아직 등록되지 않았습니다."); } else { dirty = null; closeDlg(); }
-      return;
-    }
-    if (r.code === "conflict") {
-      const cur = r.task, L = { title: "업무명", status: "상태", due: "마감일", week: "주차", assignees: "담당자", company: "계열사", category: "구분", type: "종류", memo: "메모", files: "첨부", locked: "잠금", project: "프로젝트", check: "체크리스트" };
+    dirty = null;
+    sendTask(n, isNew ? null : S.tasks.find(x => x.id === n.id), isNew);
+    if (draft) { const c = n.id; addComment(c, draft); }
+    closeDlg();
+  };
+  if (note) conflictOr(note);
+  function conflictOr(r) {
+    if (r.code === "conflict" && r.task) {
+      const cur = r.task, n = read(), L = { title: "업무명", status: "상태", due: "마감일", week: "주차", assignees: "담당자", company: "계열사", category: "구분", type: "종류", memo: "메모", files: "첨부", locked: "잠금", project: "프로젝트", check: "체크리스트" };
       const d = Object.keys(L).filter(k => JSON.stringify(cur[k]) !== JSON.stringify(n[k])).map(k => L[k]).join(", ");
       err(`<div class="msg" role="alert"><strong>${esc(r.message)}</strong><br>내가 입력한 내용과 다른 항목: ${esc(d)}<br><button type="button" class="btn ghost sm" id="useTheirs">최신 내용 불러오기</button><button type="button" class="btn red sm" id="useMine">내 내용으로 덮어쓰기</button></div>`);
-      $("#useTheirs").onclick = async e => { e.target.disabled = true; put(cur); await reload(); editTask(S.tasks.find(x => x.id === cur.id) || cur); };
-      $("#useMine").onclick = () => { t.version = cur.version; err(""); save(); };
-      return;
-    }
-    err(`<div class="msg" role="alert">${esc(r.message)}</div>`);
-  };
+      $("#useTheirs").onclick = () => { put(cur); render(); editTask(cur); };
+      $("#useMine").onclick = () => { t.version = cur.version; save(); };
+    } else err(`<div class="msg" role="alert">${esc(r.message)}</div>`);
+    dirty = () => true;
+  }
   t = { ...t };
   $("#tsave").onclick = save; form.onsubmit = e => { e.preventDefault(); if (!wl) save(); };
   if (isNew) { form.elements.title.focus(); return; }
   $("#tdel").onclick = async () => {
     if (!await ask("이 업무를 삭제할까요?", `'${t.title}'을 휴지통으로 옮깁니다. 30일 안에 복구할 수 있습니다.`, "삭제", true)) return;
-    const r = await api("remove", { id: t.id });
-    if (!r.ok) return err(`<div class="msg" role="alert">${esc(r.message)}</div>`);
-    S.tasks = S.tasks.filter(x => x.id !== t.id); dirty = null; closeDlg(); render(); toast("업무를 삭제했습니다."); reload();
+    dirty = null; closeDlg(); const old = S.tasks.find(x => x.id === t.id) || t;
+    bg(t.id, { apply: () => { S.tasks = S.tasks.filter(x => x.id !== t.id); }, undo: () => put(old), call: () => api("remove", { id: t.id }), ok: () => toast("업무를 휴지통으로 옮겼습니다.") });
   };
   side(t, "c");
+}
+function sendTask(n, old, isNew) {
+  n = { ...n, pins: (old || n).pins || [], check: n.check || [] };
+  return bg(n.id, {
+    name: n.title, apply: () => put(n), undo: r => { if (r.task) put(r.task); else if (old) put(old); else S.tasks = S.tasks.filter(x => x.id !== n.id); },
+    call: async () => { const r = await api("save", { task: n }); return r.code === "conflict" && same(r.task, n) ? { ok: true, task: r.task, rev: Infinity } : r; },
+    ok: r => { put(r.task); toast(isNew ? "업무를 등록했습니다." : "업무를 저장했습니다."); }, retry: r => editTask(n, {}, r)
+  });
+}
+function addComment(taskId, text, id = newId("c")) {
+  const c = { id, taskId, user: S.user, text, at: new Date(Date.now() + 9 * 36e5).toISOString().slice(0, 19) + "+09:00" }, redraw = () => { const b = $("#side"); if (b && b.dataset.tab === "c" && b.dataset.id === taskId) { const v = $("#ctext").value; side({ id: taskId }, "c"); $("#ctext").value = v; } };
+  return bg(id, { name: "댓글", apply: () => { if (!S.comments.some(x => x.id === id)) S.comments.push(c); redraw(); }, undo: r => { S.comments = S.comments.filter(x => x.id !== id); redraw(); if ($("#ctext") && $("#side").dataset.id === taskId && !$("#ctext").value) $("#ctext").value = text; }, call: () => api("addComment", { id, taskId, text }), ok: r => { S.comments = S.comments.map(x => x.id === id ? r.comment : x); } });
 }
 const same = (a, b) => ["title", "status", "due", "week", "company", "category", "type", "memo", "locked", "project"].every(k => a[k] === b[k]) && JSON.stringify(a.check) === JSON.stringify(b.check) && String(a.assignees) === String(b.assignees) && String(a.files) === String(b.files);
 function put(t) { const i = S.tasks.findIndex(x => x.id === t.id); if (i < 0) S.tasks.push(t); else S.tasks[i] = t; }
@@ -421,37 +455,25 @@ async function side(t, tab) {
     if (box.isConnected && box.dataset.tab === "h") box.innerHTML = `<div class="feed">${r.ok ? feed(r.history) || `<div class="empty">변경 기록이 없습니다.</div>` : `<div class="empty">${esc(r.message)}</div>`}</div>`;
     return;
   }
-  box.dataset.tab = "c";
+  box.dataset.tab = "c"; box.dataset.id = t.id;
   const l = S.comments.filter(c => c.taskId === t.id);
   box.innerHTML = `<div class="feed">${l.map(c => `<div><p style="color:var(--ink)">${esc(c.text)}</p><small>${esc(c.user)} · ${esc(when(c.at))}${c.user === S.user ? ` · <button data-cdel="${esc(c.id)}" style="text-decoration:underline">삭제</button>` : ""}</small></div>`).join("") || `<div class="empty">아직 댓글이 없습니다.</div>`}</div><textarea class="inp" id="ctext" rows="3" maxlength="3000" placeholder="댓글을 입력하세요" aria-label="댓글"></textarea><button class="btn ghost" id="cadd" style="margin-top:8px;width:100%">댓글 등록</button>`;
-  const cid = newId("c");
-  $("#cadd").onclick = async e => {
-    const text = $("#ctext").value.trim(); if (!text) return $("#ctext").focus();
-    e.target.disabled = true; const r = await api("addComment", { id: cid, taskId: t.id, text });
-    if (!r.ok) { e.target.disabled = false; return toast(r.message, true); }
-    if (!S.comments.some(c => c.id === r.comment.id)) S.comments.push(r.comment);
-    if (box.isConnected) side(t, "c"); render();
-  };
+  $("#cadd").onclick = () => { const text = $("#ctext").value.trim(); if (!text) return $("#ctext").focus(); $("#ctext").value = ""; addComment(t.id, text); };
   $$("[data-cdel]", box).forEach(b => b.onclick = async () => {
     if (!await ask("댓글을 삭제할까요?", "되돌릴 수 없습니다.", "삭제", true)) return;
-    const r = await api("removeComment", { id: b.dataset.cdel }); if (!r.ok) return toast(r.message, true);
-    S.comments = S.comments.filter(c => c.id !== b.dataset.cdel); side(t, "c"); render();
+    const id = b.dataset.cdel; await settled(id); const old = S.comments.find(c => c.id === id); bg(id, { apply: () => { S.comments = S.comments.filter(c => c.id !== id); }, undo: () => { S.comments.push(old); }, call: () => api("removeComment", { id }) }); side(t, "c");
   });
 }
 async function setStatus(id, status) {
   const t = S.tasks.find(x => x.id === id); if (!t || t.status === status || S.busy.has(id)) return render();
   if (locked(t)) { render(); return toast("잠긴 업무는 상태를 바꿀 수 없습니다.", true); }
-  S.busy.add(id); put({ ...t, status }); render();
-  const r = await api("save", { task: { ...t, status } });
-  S.busy.delete(id);
-  if (r.ok) { put(r.task); render(); toast(`'${status}'${status === "완료" || status === "취소" ? "로" : "으로"} 바꿨습니다.`); }
-  else { put(r.task || t); render(); toast(r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, true); }
-  reload();
+  await settled(id); const cur = S.tasks.find(x => x.id === id) || t, n = { ...cur, status };
+  bg(id, { apply: () => put(n), undo: r => put(r.task || cur), call: () => api("save", { task: n }), ok: r => { put(r.task); toast(`'${status}'${status === "완료" || status === "취소" ? "로" : "으로"} 바꿨습니다.`); }, name: t.title, retry: r => toast(r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, true) });
 }
 
 /* ---------- 관리 ---------- */
 const actions = {
-  refresh: () => load(true, true), newMeet: () => editMeet(), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
+  refresh: () => load(true), newMeet: () => editMeet(), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
   retry: () => enter(),
   async demo() { try { S.demo = await window.HubDemo.start(); S.user = "팀원 A"; S.tab = "today"; enter(); } catch (e) { S.demo = null; toast(e.message, true); } },
   leaveDemo: () => location.reload(),
@@ -522,9 +544,10 @@ function editRule(id) {
 }
 
 /* ---------- 휴가 창 ---------- */
-function editLeave(l) {
+function editLeave(l, note = null) {
+  if (l && !note && S.pend.has(l.id)) { settled(l.id).then(() => { const x = S.leaves.find(y => y.id === l.id); if (x) editLeave(x); }); return; }
   if (!S.leaveOk) return toast("구글 시트 연동 코드를 새 버전으로 바꾸면 휴가를 등록할 수 있습니다.", true);
-  const isNew = !l, first = () => { let d = today(); while (offDay(d)) d = addDays(d, 1); return d; };
+  const isNew = !l || (note && !l.version), first = () => { let d = today(); while (offDay(d)) d = addDays(d, 1); return d; };
   l ||= { id: newId("l"), name: S.user, kind: "연차", start: first(), end: first(), reason: "", version: 0 };
   show(dh(isNew ? "휴가 등록" : "휴가 수정") + `<form class="db" id="lf"><div id="lerr"></div><label class="f"><span>이름</span><select class="inp" name="name">${options(uniq([...S.config.members, S.user, l.name]), l.name)}</select></label><div class="lb">종류</div><div class="ppl">${KINDS.map(k => `<label><input type="radio" name="kind" value="${k}"${k === l.kind ? " checked" : ""}><span>${k}</span></label>`).join("")}</div>
   <div class="g2"><label class="f"><span id="lsl">시작일</span><input class="inp" type="date" name="start" value="${esc(l.start)}" required></label><label class="f" id="lew"><span>종료일</span><input class="inp" type="date" name="end" value="${esc(l.end)}" required></label></div>
@@ -545,11 +568,12 @@ function editLeave(l) {
   const save = async () => {
     const b = $("#lsave"), n = read(); if (b.disabled) return;
     if (!n.start || !n.end) return err("날짜를 입력해 주세요."); if (n.end < n.start) return err("종료일이 시작일보다 빠릅니다."); if (!info()) return err("선택한 기간에 근무일이 없습니다.");
-    b.disabled = true; const r = await api("saveLeave", { leave: n }); if (!b.isConnected) return; b.disabled = false;
-    if (!r.ok) return err(r.message);
-    S.leaves = [...S.leaves.filter(x => x.id !== r.leave.id), r.leave]; dirty = null; closeDlg(); render(); toast(isNew ? "휴가를 등록했습니다." : "휴가를 저장했습니다."); reload();
+    const old = S.leaves.find(x => x.id === n.id), setL = x => { S.leaves = [...S.leaves.filter(y => y.id !== n.id), ...(x ? [x] : [])]; };
+    dirty = null; closeDlg();
+    bg(n.id, { name: `${n.name} ${n.kind}`, apply: () => setL(n), undo: () => setL(old), call: () => api("saveLeave", { leave: n }), ok: r => { setL(r.leave); toast(isNew ? "휴가를 등록했습니다." : "휴가를 저장했습니다."); }, retry: r => editLeave(n, r) });
   };
   $("#lsave").onclick = save; form.onsubmit = e => { e.preventDefault(); save(); };
+  if (note) { err(note.message); dirty = () => true; }
   if (!isNew) $("#ldel").onclick = async () => {
     if (!await ask("이 휴가를 취소할까요?", `${l.name}님의 ${l.kind} ${span(l)} 일정을 지웁니다.`, "휴가 취소", true)) return;
     const r = await api("removeLeave", { id: l.id }); if (!r.ok) return err(r.message);
@@ -592,26 +616,23 @@ function viewMeet(m, tab = "p") {
   show(`${dh("회의록")}<div class="edit"><div class="db"><div class="mh"><h3>${esc(m.title)}</h3>${mst(m)}</div><dl class="inf">${info.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}${m.files.filter(Boolean).map((f, i) => `<dt>첨부 ${i + 1}</dt><dd><a href="${esc(f)}" target="_blank" rel="noopener noreferrer">${esc(f)}</a></dd>`).join("")}</dl><div class="pre body">${m.body ? bodyHtml(m.body) : "본문이 없습니다."}</div></div>
   <aside class="side"><div class="seg" style="margin-bottom:8px"><button data-ms="p" aria-pressed="${tab === "p"}">지난 회의</button><button data-ms="h" aria-pressed="${tab === "h"}">변경 이력</button></div><div id="side"></div></aside></div>
   <div class="df"><button class="btn txt" id="mdel">삭제</button><div><button class="btn ghost" id="mc1">전체 복사</button><button class="btn ghost" id="mc2">요약 복사</button><button class="btn ghost" id="mtask">업무로 등록</button><button class="btn main" id="medit">수정</button></div></div>`, true);
+  $("#dlg").dataset.mid = m.id;
   const sd = async k => { $$("[data-ms]").forEach(b => b.setAttribute("aria-pressed", b.dataset.ms === k)); const b = $("#side"); b.dataset.k = k; if (k === "p") { b.innerHTML = prevHtml(m); return; } b.innerHTML = `<div class="empty">불러오는 중</div>`; const r = await api("history", { id: m.id }); if (b.isConnected && b.dataset.k === "h") b.innerHTML = `<div class="feed">${r.ok ? feed(r.history) || `<div class="empty">변경 기록이 없습니다.</div>` : esc(r.message)}</div>`; };
   $$("[data-ms]").forEach(b => b.onclick = () => sd(b.dataset.ms)); sd(tab);
   $("#mc1").onclick = () => copy(fullText(m), "회의록 전체를 복사했습니다."); $("#mc2").onclick = () => copy(shortText(m), "안건과 Next Step을 복사했습니다.");
   $("#medit").onclick = () => editMeet(m); $("#mtask").onclick = () => meetTasks(m);
-  $("#mdel").onclick = async () => { if (!await ask("이 회의록을 삭제할까요?", `'${m.title}'을 휴지통으로 옮깁니다. 30일 안에 복구할 수 있습니다.`, "삭제", true)) return; const r = await api("removeMeeting", { id: m.id, version: m.version }); if (!r.ok) return toast(r.message, true); S.meetings = S.meetings.filter(x => x.id !== m.id); closeDlg(); render(); toast("회의록을 삭제했습니다."); reload(); };
+  $("#mdel").onclick = async () => { if (!await ask("이 회의록을 삭제할까요?", `'${m.title}'을 휴지통으로 옮깁니다. 30일 안에 복구할 수 있습니다.`, "삭제", true)) return; closeDlg(); await settled(m.id); const c = S.meetings.find(x => x.id === m.id) || m; bg(m.id, { apply: () => { S.meetings = S.meetings.filter(x => x.id !== m.id); }, undo: () => { S.meetings = [...S.meetings.filter(x => x.id !== m.id), c]; }, call: () => api("removeMeeting", { id: c.id, version: c.version }), ok: () => toast("회의록을 휴지통으로 옮겼습니다.") }); };
 }
 async function setMeetStatus(id, status) {
   const m = S.meetings.find(x => x.id === id), viewing = $("#dlg").open && !!$("#medit"); if (!m || m.status === status || S.busy.has(id)) return;
-  const put = x => { S.meetings = S.meetings.map(y => y.id === id ? x : y); }, show = () => { render(); const k = $("#dlg [data-ms][aria-pressed=true]"); if (viewing && $("#dlg").open && $("#medit")) viewMeet(S.meetings.find(x => x.id === id), k ? k.dataset.ms : "p"); };
-  S.busy.add(id); $$(`[data-mst="${CSS.escape(id)}"]`).forEach(e => { e.disabled = true; e.dataset.s = status; });
-  const r = await api("saveMeeting", { meeting: { ...m, status } });
-  S.busy.delete(id);
-  if (r.ok || r.meeting) put(r.meeting);
-  show();
-  toast(r.ok ? `회의록 상태를 '${status}'${status === "완료" ? "로" : "으로"} 바꿨습니다.` : r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, !r.ok);
-  reload();
+  const put = x => { S.meetings = S.meetings.map(y => y.id === id ? x : y); }, show = () => { const k = $("#dlg [data-ms][aria-pressed=true]"); if (viewing && $("#dlg").open && $("#medit")) viewMeet(S.meetings.find(x => x.id === id), k ? k.dataset.ms : "p"); };
+  await settled(id); const cur = S.meetings.find(x => x.id === id) || m, n = { ...cur, status };
+  bg(id, { apply: () => { put(n); show(); }, undo: r => { put(r.meeting || cur); show(); }, call: () => api("saveMeeting", { meeting: n }), ok: r => { put(r.meeting); show(); toast(`회의록 상태를 '${status}'${status === "완료" ? "로" : "으로"} 바꿨습니다.`); }, name: m.title, retry: r => toast(r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, true) });
 }
-function editMeet(m) {
+function editMeet(m, note = null) {
+  if (m && !note && S.pend.has(m.id)) { settled(m.id).then(() => { const x = S.meetings.find(y => y.id === m.id); if (x) editMeet(x); }); return; }
   if (!S.meetOk) return toast("구글 시트 연동 코드를 새 버전으로 바꾸면 회의록을 쓸 수 있습니다.", true);
-  const isNew = !m;
+  const isNew = !m || (note && !m.version);
   m = m ? { ...m } : { id: newId("m"), title: "", company: "", date: today(), start: "", end: "", place: "", members: S.config.members.includes(S.user) ? [S.user] : [], guests: "", status: "진행 중", body: TEMPLATE, files: ["", "", ""], version: 0 };
   show(`${dh(isNew ? "회의록 쓰기" : "회의록 수정")}<div class="edit"><form class="db" id="mf"><div id="merr"></div>
   <label class="f"><span>회의명</span><input class="inp" name="title" maxlength="300" placeholder="예: 계열사 정기미팅" value="${esc(m.title)}" required></label>
@@ -635,7 +656,7 @@ function editMeet(m) {
     const n = read(); Object.assign(auto, { date: dateLine(n), place: n.place, who: whoLine(n) }); prev();
     toast(done.length ? `본문을 읽어 채웠습니다: ${done.join(", ")}. 맞는지 확인해 주세요.` : "본문 위쪽에서 Date, Venue, Attendance를 찾지 못했습니다.", !done.length);
   };
-  if (isNew) pushHead(); prev();
+  if (isNew && !note) pushHead(); prev();
   form.addEventListener("change", e => { const k = e.target.name; if (!k || k === "body" || k === "file" || k === "project") return; touched.add({ who: "members", guests: "members", end: "start" }[k] || k); pushHead(); prev(); });
   body.addEventListener("paste", e => {
     const t = (e.clipboardData || { getData: () => "" }).getData("text/plain").replace(/\r\n/g, "\n"); if (!Object.values(HEAD).some(r => topPart(t).some(l => r.test(l)))) return;
@@ -651,14 +672,19 @@ function editMeet(m) {
     const b = $("#msave"), n = read(); if (b.disabled) return;
     if (!n.title) { err("회의명을 입력해 주세요."); return E.title.focus(); } if (!n.date) return err("회의 날짜를 입력해 주세요.");
     if (n.files.some(f => f && !/^https?:\/\//i.test(f))) return err("첨부 링크는 https:// 로 시작하는 주소만 넣을 수 있습니다.");
-    b.disabled = true; b.textContent = "저장하는 중"; const r = await api("saveMeeting", { meeting: n }); if (!b.isConnected) return; b.disabled = false; b.textContent = "저장";
-    if (r.ok) { S.meetings = [...S.meetings.filter(x => x.id !== r.meeting.id), r.meeting]; dirty = null; render(); viewMeet(r.meeting); toast("회의록을 저장했습니다."); reload(); return; }
-    if (r.code !== "conflict") return err(esc(r.message));
+    const old = S.meetings.find(x => x.id === n.id), setM = x => { S.meetings = [...S.meetings.filter(y => y.id !== n.id), ...(x ? [x] : [])]; }, showing = () => $("#dlg").open && $("#medit") && $("#dlg").dataset.mid === n.id;
+    dirty = null;
+    bg(n.id, { name: n.title, apply: () => setM(n), undo: r => { setM(r.meeting || old); if (showing()) $("#dlg").close(); }, call: () => api("saveMeeting", { meeting: n }), ok: r => { setM(r.meeting); if (showing()) viewMeet(r.meeting); toast("회의록을 저장했습니다."); }, retry: r => editMeet(n, r) });
+    viewMeet(n);
+  };
+  const conflictOr = r => {
+    dirty = () => true;
+    if (r.code !== "conflict" || !r.meeting) return err(esc(r.message));
     err(`<strong>${esc(r.message)}</strong><br>덮어쓰면 먼저 저장된 내용이 사라집니다. 내 본문을 복사해 둔 뒤 최신 내용을 불러와 합치는 것이 안전합니다.<br><button type="button" class="btn ghost sm" id="mcp">내 본문 복사</button><button type="button" class="btn ghost sm" id="mth">최신 내용 불러오기</button><button type="button" class="btn red sm" id="mmi">내 내용으로 덮어쓰기</button>`);
-    $("#mcp").onclick = () => copy(n.body, "내 본문을 복사했습니다."); $("#mth").onclick = () => { S.meetings = [...S.meetings.filter(x => x.id !== r.meeting.id), r.meeting]; render(); editMeet(r.meeting); }; $("#mmi").onclick = () => { m.version = r.meeting.version; save(); };
+    $("#mcp").onclick = () => copy(read().body, "내 본문을 복사했습니다."); $("#mth").onclick = () => editMeet(r.meeting); $("#mmi").onclick = () => { m.version = r.meeting.version; save(); };
   };
   $("#msave").onclick = save; form.onsubmit = e => { e.preventDefault(); save(); };
-  if (isNew) E.title.focus();
+  if (note) conflictOr(note); else if (isNew) E.title.focus();
 }
 /* [Next Step] 의 할 일을 나눠 업무 후보로 만듦 */
 function stepItems(m, split) {
@@ -704,8 +730,9 @@ const FORMS = {
   roles: ["R&R", [["title", "이름", "text"], ["part", "파트", "text"], ["memo", "담당 업무", "area"]], () => ({})],
   sets: ["업무 세트", [["title", "세트명", "text"], ["memo", "업무 목록 (한 줄에 하나. 앞 숫자는 기준일에서 며칠 전후인지)", "area"]], () => ({ memo: "-3 | 초안 작성\n-2 | 내부 검토\n0 | 배포\n+1 | 보도 모니터링" })]
 };
-function editDoc(col, item, preset) {
-  const [label, fields, def] = FORMS[col], isNew = !item; const base = Object.fromEntries(fields.map(([k, , t]) => [k, t === "list" ? [] : ""]));
+function editDoc(col, item, preset, note = null) {
+  if (item && !note && S.pend.has(item.id)) { settled(item.id).then(() => { const x = S.docs[col].find(y => y.id === item.id); if (x) editDoc(col, x); }); return; }
+  const [label, fields, def] = FORMS[col], isNew = !item || (note && !item.version); const base = Object.fromEntries(fields.map(([k, , t]) => [k, t === "list" ? [] : ""]));
   const it = item ? { ...item } : { id: newId("d"), version: 0, ...base, ...def(), ...preset };
   const inp = ([k, l, t]) => { const v = it[k];
     if (t === "list") return `<div class="fw"><div class="lb">${l}</div>${ppl(v)}</div>`;
@@ -719,12 +746,23 @@ function editDoc(col, item, preset) {
   if (form.elements.start && form.elements.end && col === "events") form.elements.start.onchange = e => { const x = form.elements.end; if (!x.value || x.value < e.target.value) x.value = e.target.value; };
   const err = h => { $("#derr").innerHTML = `<div class="msg" role="alert">${h}</div>`; $("#dlg").scrollTop = 0; };
   const save = async () => {
-    const b = $("#dsave"), n = read(); if (b.disabled) return; b.disabled = true; const r = await api("saveDoc", { col, item: n }); if (!b.isConnected) return; b.disabled = false;
-    if (r.ok) { S.docs[col] = [...S.docs[col].filter(x => x.id !== r.item.id), r.item]; dirty = null; filters(); render(); if (col === "projects") viewProj(r.item.id); else if (col === "sets") setsDlg(); else closeDlg(); toast(`${label}: 저장했습니다.`); reload(); return; }
-    if (r.code !== "conflict" || !r.item) return err(esc(r.message));
-    err(`<strong>${esc(r.message)}</strong><br><button type="button" class="btn ghost sm" id="dth">최신 내용 불러오기</button><button type="button" class="btn red sm" id="dmi">내 내용으로 덮어쓰기</button>`);
-    $("#dth").onclick = () => { S.docs[col] = S.docs[col].map(x => x.id === r.item.id ? r.item : x); render(); editDoc(col, r.item); }; $("#dmi").onclick = () => { it.version = r.item.version; save(); };
+    const n = read(), miss = ({ calls: ["title", "date"], events: ["title", "start"], links: ["title", "link"], sets: ["title", "memo"] }[col] || ["title"]).find(k => !n[k]);
+    if (miss) return err(esc(`${fields.find(f => f[0] === miss)[1].split(" (")[0]} 칸을 채워 주세요.`));
+    if (n.link && !/^https?:\/\//i.test(n.link)) return err("주소는 https:// 로 시작해야 합니다.");
+    if (n.start && n.end && n.end < n.start) return err("종료일이 시작일보다 빠릅니다.");
+    const old = S.docs[col].find(x => x.id === n.id), setD = x => { S.docs[col] = [...S.docs[col].filter(y => y.id !== n.id), ...(x ? [x] : [])]; };
+    dirty = null;
+    bg(n.id, { name: n.title.slice(0, 40), apply: () => setD(n), undo: r => setD(r.item || old), call: () => api("saveDoc", { col, item: n }), ok: r => { setD(r.item); toast(`${label}: 저장했습니다.`); }, retry: r => editDoc(col, n, null, r) });
+    if (col === "projects") viewProj(n.id); else if (col === "sets") setsDlg(); else closeDlg();
   };
+  if (note) {
+    dirty = () => true;
+    if (note.code !== "conflict" || !note.item) err(esc(note.message));
+    else {
+      err(`<strong>${esc(note.message)}</strong><br><button type="button" class="btn ghost sm" id="dth">최신 내용 불러오기</button><button type="button" class="btn red sm" id="dmi">내 내용으로 덮어쓰기</button>`);
+      $("#dth").onclick = () => editDoc(col, note.item); $("#dmi").onclick = () => { it.version = note.item.version; save(); };
+    }
+  }
   form.onsubmit = e => { e.preventDefault(); save(); };
   if (!isNew) $("#ddel").onclick = async () => { if (!await ask("삭제할까요?", "휴지통으로 옮기며 30일 안에 복구할 수 있습니다." + (col === "projects" ? " 연결된 업무는 그대로 남습니다." : ""), "삭제", true)) return; const r = await api("removeDoc", { col, id: it.id, version: it.version }); if (!r.ok) return err(esc(r.message)); S.docs[col] = S.docs[col].filter(x => x.id !== it.id); dirty = null; closeDlg(); filters(); render(); toast("휴지통으로 옮겼습니다."); reload(); };
 }
@@ -761,9 +799,8 @@ const quickHint = () => { const v = $("#qi").value.trim(), h = $("#qh"); if (!v)
 $("#qi").addEventListener("input", quickHint);
 $("#qf").onsubmit = async e => {
   e.preventDefault(); const v = $("#qi").value.trim(); if (!v || $("#qb").disabled) return; const q = parseQuick(v); if (!q.title) return toast("업무명을 함께 적어 주세요.", true);
-  $("#qb").disabled = true; const t = { id: newId("t"), title: q.title, assignees: q.assignees, due: q.due, week: weekOf(q.due), status: "시작 전", category: "", company: q.company, type: "", memo: "", files: [], check: [], project: "", locked: false, version: 0 };
-  const r = await api("save", { task: t }); $("#qb").disabled = false; if (!r.ok) return toast(r.message, true);
-  $("#qi").value = ""; quickHint(); put(r.task); render(); toast(`등록했습니다: ${q.title} (${md(q.due)})`); reload();
+  const t = { id: newId("t"), title: q.title, assignees: q.assignees, due: q.due, week: weekOf(q.due), status: "시작 전", category: "", company: q.company, type: "", memo: "", files: ["", "", "", ""], check: [], project: "", locked: false, version: 0 };
+  $("#qi").value = ""; quickHint(); sendTask(t, null, true);
 };
 
 /* ---------- 업무 세트 ---------- */
@@ -865,7 +902,8 @@ document.addEventListener("click", async e => {
   if (d.act) { e.preventDefault(); actions[d.act](); }
   else if (d.tab) { S.tab = d.tab; render(); window.scrollTo(0, 0); }
   else if (d.open) { const t = S.tasks.find(x => x.id === d.open); if (t) editTask(t); }
-  else if (d.pin) { const t = S.tasks.find(x => x.id === d.pin); if (!t) return; const on = !pinned(t); b.disabled = true; const r = await api("pin", { id: t.id, on }); if (!r.ok) { b.disabled = false; return toast(r.message, true); } S.tasks = S.tasks.map(x => x.id === t.id ? { ...x, pins: r.pins } : x); render(); toast(on ? "내 중요 업무로 고정했습니다." : "고정을 풀었습니다."); }
+  else if (d.pin) { const t = S.tasks.find(x => x.id === d.pin); if (!t) return; const on = !pinned(t); await settled(t.id); const setP = p => { S.tasks = S.tasks.map(x => x.id === t.id ? { ...x, pins: p } : x); }, was = t.pins; bg(t.id, { apply: () => setP(on ? [...was.filter(n => n !== S.user), S.user] : was.filter(n => n !== S.user)), undo: () => setP(was), call: () => api("pin", { id: t.id, on }), ok: r => setP(r.pins) }); }
+  else if (d.fail !== undefined) { const f = S.fails.splice(+d.fail, 1)[0]; failBar(); if (f) f.retry(f.r); }
   else if (d.new) editDoc(d.new);
   else if (d.doc) { const x = S.docs[d.doc].find(i => i.id === d.id); if (x) editDoc(d.doc, x); }
   else if (d.proj) viewProj(d.proj);
@@ -901,6 +939,6 @@ document.addEventListener("dragstart", e => { const c = e.target.closest && e.ta
 document.addEventListener("dragover", e => { const c = e.target.closest(".col"); $$(".col.over").forEach(x => x !== c && x.classList.remove("over")); if (c && drag) { e.preventDefault(); c.classList.add("over"); } });
 document.addEventListener("drop", e => { const c = e.target.closest(".col"); if (c && drag) { e.preventDefault(); setStatus(drag, c.dataset.col); } });
 document.addEventListener("dragend", () => { drag = ""; $$(".col.over").forEach(x => x.classList.remove("over")); });
-window.addEventListener("beforeunload", e => { if (dirty && dirty()) e.preventDefault(); });
+window.addEventListener("beforeunload", e => { if ((dirty && dirty()) || S.pend.size || S.fails.length) e.preventDefault(); });
 gate();
 })();

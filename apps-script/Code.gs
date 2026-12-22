@@ -114,7 +114,20 @@ function changeTeamPassword() {
 
 /* ---------- 인증 ---------- */
 
-function props_() { return PropertiesService.getScriptProperties(); }
+/* 한 요청 안에서 같은 값을 여러 번 읽지 않도록 보관. 잠금을 얻으면 비우고 새로 읽음 */
+var MEMO = { props: null, rows: {} };
+function fresh_() { MEMO = { props: null, rows: {} }; }
+function props_() {
+  var sp = PropertiesService.getScriptProperties();
+  if (!MEMO.props) MEMO.props = sp.getProperties();
+  var m = MEMO.props;
+  return {
+    getProperty: function (k) { return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+    setProperty: function (k, v) { m[k] = String(v); sp.setProperty(k, String(v)); },
+    setProperties: function (o) { Object.keys(o).forEach(function (k) { m[k] = String(o[k]); }); sp.setProperties(o); },
+    deleteProperty: function (k) { delete m[k]; sp.deleteProperty(k); }
+  };
+}
 
 function hex_(bytes) {
   return bytes.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
@@ -202,7 +215,17 @@ var WRITE = {
   bulk: bulk_, pin: pin_, saveDoc: saveDoc_, removeDoc: removeDoc_, restore: restore_, saveAlarm: saveAlarm_
 };
 
+/* 어떤 저장이 어떤 데이터를 바꾸는지 */
+var TOUCH = {
+  save: ['tasks'], remove: ['tasks'], bulk: ['tasks'], rollover: ['tasks'], importTasks: ['tasks'], addTasks: ['tasks'], pin: ['tasks'],
+  setLock: ['locks'], addComment: ['comments'], removeComment: ['comments'], saveRule: ['rules', 'tasks'], removeRule: ['rules'],
+  saveLeave: ['leaves'], removeLeave: ['leaves'], saveMeeting: ['meetings'], removeMeeting: ['meetings'], saveDoc: ['docs'], removeDoc: ['docs'],
+  restore: ['tasks', 'meetings', 'docs', 'comments'], saveAlarm: []
+};
+var GROUPS = ['tasks', 'locks', 'comments', 'rules', 'leaves', 'meetings', 'docs'];
+
 function handle_(q) {
+  fresh_();
   if (q.action === 'login') return login_(q);
   var who = who_(q.token);
   if (q.action === 'setMyPassword' && who) return withLock_(function () { return setMyPassword_(q, who); });
@@ -213,7 +236,7 @@ function handle_(q) {
   if (!Object.prototype.hasOwnProperty.call(WRITE, q.action)) return fail_('action', '알 수 없는 요청입니다.');
   return withLock_(function () {
     var r = WRITE[q.action](q, who.name);
-    if (r.ok) r.rev = bump_();
+    if (r.ok) { r.rev = bump_(TOUCH[q.action]); r.g = groups_(); }
     return r;
   });
 }
@@ -222,6 +245,7 @@ function withLock_(fn) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return fail_('busy', '다른 팀원이 저장 중입니다. 잠시 뒤 다시 시도해 주세요.');
   try {
+    fresh_();
     ensureSheets_();
     var r = fn();
     SpreadsheetApp.flush();
@@ -236,7 +260,13 @@ function json_(o) {
 }
 function fail_(code, message) { return { ok: false, code: code, message: message }; }
 function rev_() { return Number(props_().getProperty('REV') || 0); }
-function bump_() { var r = rev_() + 1; props_().setProperty('REV', String(r)); return r; }
+function groups_() { var o = JSON.parse(props_().getProperty('GREV') || '{}'); GROUPS.forEach(function (k) { o[k] = o[k] || 0; }); return o; }
+function bump_(touched) {
+  var r = rev_() + 1, g = groups_();
+  touched.forEach(function (k) { g[k] = r; });
+  props_().setProperties({ REV: String(r), GREV: JSON.stringify(g) });
+  return r;
+}
 
 /* ---------- 시트 읽기·쓰기 ---------- */
 
@@ -267,11 +297,13 @@ function cell_(v) {
   return v === '' || v === null || v === undefined ? '' : "'" + v;
 }
 function rows_(name) {
-  var s = sheet_(name);
-  return s ? s.getDataRange().getValues().slice(1) : [];
+  if (!MEMO.rows[name]) { var s = sheet_(name); MEMO.rows[name] = s ? s.getDataRange().getValues().slice(1) : []; }
+  return MEMO.rows[name];
 }
+function drop_(name, i) { delete MEMO.rows[name]; sheet_(name).deleteRow(i + 2); }
 function append_(name, rows) {
   if (!rows.length) return;
+  delete MEMO.rows[name];
   if (!sheet_(name)) ensureSheets_(true);
   var s = sheet_(name), start = s.getLastRow() + 1;
   var need = start + rows.length - 1 - s.getMaxRows();
@@ -279,6 +311,7 @@ function append_(name, rows) {
   s.getRange(start, 1, rows.length, COLS[name].length).setValues(rows.map(function (r) { return r.map(cell_); }));
 }
 function rewrite_(name, index, row) {
+  delete MEMO.rows[name];
   sheet_(name).getRange(index + 2, 1, 1, COLS[name].length).setValues([row.map(cell_)]);
 }
 function findRow_(name, id) {
@@ -314,6 +347,7 @@ function checks_(v) {
 function writeTasks_(all, idx) {
   if (!idx.length) return;
   var a = Math.min.apply(null, idx), b = Math.max.apply(null, idx);
+  delete MEMO.rows[SH.TASK];
   sheet_(SH.TASK).getRange(a + 2, 1, b - a + 1, COLS[SH.TASK].length).setValues(all.slice(a, b + 1).map(function (t) { return fromTask_(t).map(cell_); }));
 }
 function tasks_() { return rows_(SH.TASK).filter(function (r) { return text_(r[0]); }).map(toTask_); }
@@ -361,17 +395,29 @@ function log_(list) { append_(SH.LOG, list.map(function (x) { return [now_(), x.
 function load_(q, user) {
   ensureSheets_();
   addRecurring_();
-  var rev = rev_();
+  /* 저장 중이던 행을 놓치지 않도록 다음 비교 시각은 1분 앞당겨 알려 줌 */
+  var since = Utilities.formatDate(new Date(Date.now() - 60000), 'Asia/Seoul', "yyyy-MM-dd'T'HH:mm:ss'+09:00'");
+  var rev = rev_(), g = groups_(), old = !q.force && q.g ? q.g : null;
   if (!q.force && q.rev !== undefined && Number(q.rev) === rev) return { ok: true, rev: rev, same: true };
-  var log = rows_(SH.LOG);
-  /* 회의록은 본문이 길어서 바뀌었을 때만 보냄 */
-  var mrev = Number(props_().getProperty('MREV') || 0), sameMeet = q.mrev !== undefined && Number(q.mrev) === mrev;
-  return {
-    mrev: mrev, meetings: sameMeet ? undefined : meetings_(),
-    ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(), leaves: leaves_(), holidays: holidays_(), docs: docs_(), me: alarm_(user),
-    comments: rows_(SH.COMMENT).filter(function (r) { return text_(r[0]); }).map(toComment_),
-    recent: log.slice(-15).reverse().map(toLog_)
-  };
+  function need(k) { return !old || Number(old[k]) !== g[k]; }
+  var r = { ok: true, rev: rev, g: g, since: since, recent: tail_(SH.LOG, 15).reverse().map(toLog_) };
+  if (need('tasks')) {
+    var all = tasks_();
+    if (old && q.since) { r.taskIds = all.map(function (t) { return t.id; }); r.taskNew = all.filter(function (t) { return t.updatedAt >= q.since; }); }
+    else r.tasks = all;
+  }
+  if (need('locks')) r.locks = locks_();
+  if (need('rules')) r.rules = rules_();
+  if (need('leaves')) r.leaves = leaves_();
+  if (need('docs')) r.docs = docs_();
+  if (need('meetings')) r.meetings = meetings_();
+  if (need('comments')) r.comments = rows_(SH.COMMENT).filter(function (x) { return text_(x[0]); }).map(toComment_);
+  if (!old) { r.config = config_(); r.holidays = holidays_(); r.me = alarm_(user); }
+  return r;
+}
+function tail_(name, n) {
+  var s = sheet_(name), last = s ? s.getLastRow() : 0, k = Math.min(n, last - 1);
+  return k > 0 ? s.getRange(last - k + 1, 1, k, COLS[name].length).getValues() : [];
 }
 function config_() {
   var r = rows_(SH.CONF);
@@ -446,7 +492,7 @@ function remove_(q, user) {
   var old = toTask_(rows_(SH.TASK)[i]), msg = blocked_(old, null, locks_());
   if (msg) return fail_('locked', msg);
   trash_('업무', old, old.title, user);
-  sheet_(SH.TASK).deleteRow(i + 2);
+  drop_(SH.TASK, i);
   log_([{ user: user, id: old.id, title: old.title, text: '업무 삭제 (휴지통)' }]);
   return { ok: true, id: old.id };
 }
@@ -513,7 +559,7 @@ function removeComment_(q, user) {
   var i = findRow_(SH.COMMENT, q.id);
   if (i < 0) return { ok: true, id: q.id };
   if (text_(rows_(SH.COMMENT)[i][2]) !== user) return fail_('owner', '본인이 쓴 댓글만 지울 수 있습니다.');
-  sheet_(SH.COMMENT).deleteRow(i + 2);
+  drop_(SH.COMMENT, i);
   return { ok: true, id: q.id };
 }
 
@@ -542,7 +588,7 @@ function removeRule_(q, user) {
   var i = findRow_(SH.RULE, q.id);
   if (i < 0) return { ok: true };
   var t = text_(rows_(SH.RULE)[i][1]);
-  sheet_(SH.RULE).deleteRow(i + 2);
+  drop_(SH.RULE, i);
   log_([{ user: user, id: '', title: t, text: '반복 업무 규칙 삭제' }]);
   return { ok: true };
 }
@@ -552,7 +598,7 @@ function pendingRule_(r) { return r.active && r.last < week_(today_()); }
 /* 그 주에 누군가 처음 접속할 때 이번 주 업무를 한 번만 등록 */
 function addRecurring_() {
   if (!rules_().some(pendingRule_)) return;
-  withLock_(function () { if (makeRecurring_()) bump_(); return { ok: true }; });
+  withLock_(function () { if (makeRecurring_()) bump_(['tasks', 'rules']); return { ok: true }; });
 }
 function makeRecurring_() {
   var w = week_(today_()), add = [], logs = [], locked = locks_()[w];
@@ -622,7 +668,7 @@ function removeLeave_(q, user) {
   var i = findRow_(SH.LEAVE, q.id);
   if (i < 0) return { ok: true, id: q.id };
   var o = toLeave_(rows_(SH.LEAVE)[i]);
-  sheet_(SH.LEAVE).deleteRow(i + 2);
+  drop_(SH.LEAVE, i);
   log_([{ user: user, id: '', title: o.name + ' 휴가', text: o.kind + ' ' + period_(o) + ' 취소' }]);
   return { ok: true, id: o.id };
 }
@@ -637,7 +683,6 @@ function toMeeting_(r) {
 }
 function time_(v) { return v instanceof Date ? Utilities.formatDate(v, 'Asia/Seoul', 'HH:mm') : text_(v); }
 function meetings_() { return rows_(SH.MEET).filter(function (r) { return text_(r[0]); }).map(toMeeting_); }
-function bumpMeet_() { props_().setProperty('MREV', String(Number(props_().getProperty('MREV') || 0) + 1)); }
 
 function saveMeeting_(q, user) {
   var x = q.meeting || {}, id = clip_(x.id, 80), body = String(x.body || '').replace(/\r\n/g, '\n').replace(/\s+$/, '');
@@ -660,7 +705,6 @@ function saveMeeting_(q, user) {
   var row = [n.id, n.title, n.company, n.date, n.start, n.end, n.place, n.members.join(', '), n.guests, n.status, n.body, files[0], files[1], files[2],
              n.version, n.createdBy, n.updatedBy, n.updatedAt, n.project];
   if (old) rewrite_(SH.MEET, i, row); else append_(SH.MEET, [row]);
-  bumpMeet_();
   log_([{ user: user, id: id, title: n.title, text: old ? '회의록 수정: ' + changed.map(function (k) { return L[k]; }).join(', ') : '회의록 등록' }]);
   return { ok: true, meeting: n };
 }
@@ -670,8 +714,7 @@ function removeMeeting_(q, user) {
   var o = toMeeting_(rows_(SH.MEET)[i]);
   if (Number(q.version || 0) !== o.version) return fail_('conflict', (o.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다. 내용을 다시 확인해 주세요.');
   trash_('회의록', o, o.title, user);
-  sheet_(SH.MEET).deleteRow(i + 2);
-  bumpMeet_();
+  drop_(SH.MEET, i);
   log_([{ user: user, id: o.id, title: o.title, text: '회의록 삭제 (휴지통)' }]);
   return { ok: true, id: o.id };
 }
@@ -720,7 +763,7 @@ function bulk_(q, user) {
   if (gone.length > 100) return fail_('input', '삭제는 한 번에 100건까지 할 수 있습니다.');
   gone.reverse().forEach(function (i) {
     trash_('업무', all[i], all[i].title, user);
-    sheet_(SH.TASK).deleteRow(i + 2);
+    drop_(SH.TASK, i);
     logs.push({ user: user, id: all[i].id, title: all[i].title, text: '업무 삭제 (휴지통)' });
   });
   log_(logs);
@@ -734,6 +777,7 @@ function pin_(q, user) {
   var t = toTask_(rows_(SH.TASK)[i]);
   t.pins = t.pins.filter(function (n) { return n !== user; });
   if (q.on === true) t.pins.push(user);
+  t.updatedAt = now_();
   rewrite_(SH.TASK, i, fromTask_(t));
   return { ok: true, pins: t.pins };
 }
@@ -786,7 +830,7 @@ function removeDoc_(q, user) {
   var o = toDoc_(q.col, rows_(D.sheet)[i]);
   if (Number(q.version || 0) !== o.version) return fail_('conflict', (o.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다. 내용을 다시 확인해 주세요.');
   trash_(D.label, o, o.title, user);
-  sheet_(D.sheet).deleteRow(i + 2);
+  drop_(D.sheet, i);
   log_([{ user: user, id: o.id, title: o.title.slice(0, 100), text: D.label + ' 삭제 (휴지통)' }]);
   return { ok: true };
 }
@@ -797,9 +841,9 @@ function trash_(kind, obj, title, user) {
   var j = JSON.stringify(obj), n = 45000;
   if (j.length > n * 3) throw new Error('내용이 너무 길어 휴지통에 보관할 수 없습니다.');
   append_(SH.TRASH, [[obj.id, kind, String(title).slice(0, 300), j.slice(0, n), j.slice(n, n * 2), j.slice(n * 2), user, now_()]]);
-  var limit = Utilities.formatDate(new Date(Date.now() - 30 * 86400000), 'Asia/Seoul', 'yyyy-MM-dd'), r = rows_(SH.TRASH), gone = {};
-  for (var i = r.length - 1; i >= 0; i--) if (text_(r[i][7]).slice(0, 10) < limit) { if (r[i][1] === '업무') gone[text_(r[i][0])] = 1; sheet_(SH.TRASH).deleteRow(i + 2); }
-  if (Object.keys(gone).length) { var c = rows_(SH.COMMENT); for (var k = c.length - 1; k >= 0; k--) if (gone[text_(c[k][1])]) sheet_(SH.COMMENT).deleteRow(k + 2); }
+  var limit = Utilities.formatDate(new Date(Date.now() - 30 * 86400000), 'Asia/Seoul', 'yyyy-MM-dd'), r = rows_(SH.TRASH).slice(), gone = {};
+  for (var i = r.length - 1; i >= 0; i--) if (text_(r[i][7]).slice(0, 10) < limit) { if (r[i][1] === '업무') gone[text_(r[i][0])] = 1; drop_(SH.TRASH, i); }
+  if (Object.keys(gone).length) { var c = rows_(SH.COMMENT).slice(); for (var k = c.length - 1; k >= 0; k--) if (gone[text_(c[k][1])]) drop_(SH.COMMENT, k); }
 }
 function trashList_() {
   return rows_(SH.TRASH).filter(function (r) { return text_(r[0]); }).map(function (r) { return { id: text_(r[0]), kind: text_(r[1]), title: text_(r[2]), user: text_(r[6]), at: text_(r[7]) }; }).reverse();
@@ -815,8 +859,7 @@ function restore_(q, user) {
   if (sheet === SH.TASK && locks_()[o.week]) return fail_('locked', o.week + ' 주차가 잠겨 있습니다. 잠금을 해제한 뒤 복구해 주세요.');
   o.version = Number(o.version || 1) + 1; o.updatedBy = user; o.updatedAt = now_();
   append_(sheet, [sheet === SH.TASK ? fromTask_(o) : sheet === SH.MEET ? fromMeeting_(o) : fromDoc_(col, o)]);
-  sheet_(SH.TRASH).deleteRow(i + 2);
-  if (sheet === SH.MEET) bumpMeet_();
+  drop_(SH.TRASH, i);
   log_([{ user: user, id: o.id, title: String(o.title).slice(0, 100), text: q.kind + ' 복구' }]);
   return { ok: true };
 }

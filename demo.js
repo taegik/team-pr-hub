@@ -8,14 +8,14 @@ window.HubDemo = (function () {
       deleteRow: n => d.splice(n - 1, 1),
       getDataRange: () => ({ getValues: () => d.map(r => r.slice()) }),
       getLastColumn: () => (d[0] || []).length,
-      getRange: (r, c, h) => ({ setValues: v => { for (let i = 0; i < h; i++) { const row = d[r - 1 + i] || (d[r - 1 + i] = []); v[i].forEach((x, k) => { row[c - 1 + k] = val(x); }); } } })
+      getRange: (r, c, h) => ({ getValues: () => d.slice(r - 1, r - 1 + h).map(x => x.slice()), setValues: v => { for (let i = 0; i < h; i++) { const row = d[r - 1 + i] || (d[r - 1 + i] = []); v[i].forEach((x, k) => { row[c - 1 + k] = val(x); }); } } })
     }; };
     const kst = (d, f) => { const s = new Date(d.getTime() + 9 * 36e5).toISOString(); return f === "yyyy-MM-dd" ? s.slice(0, 10) : s.slice(0, 19) + "+09:00"; };
     const mac = (t, k) => { let h = 2166136261; for (const ch of t + k) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); return [0, 8, 16, 24].map(s => ((h >> s) & 255) - 128); };
     const ss = { getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = mk()) };
     return {
       SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {} },
-      PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, setProperties: o => Object.assign(props, o), deleteProperty: k => { delete props[k]; } }) },
+      PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...props }), getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, setProperties: o => Object.assign(props, o), deleteProperty: k => { delete props[k]; } }) },
       CacheService: { getScriptCache: () => ({ get: k => cache[k] ?? null, put: (k, v) => { cache[k] = v; } }) },
       LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
       ContentService: { createTextOutput: t => ({ t, setMimeType() { return this; } }), MimeType: { JSON: 1 } },

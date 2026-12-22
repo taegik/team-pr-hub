@@ -223,3 +223,6 @@ dialog .sec{margin:0 20px 16px}#sr .sec{margin:0 0 12px}
 span.st[data-s="보류"]{background:#EEEAF3;color:#5F3A86}
 @media(max-width:900px){.lib{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:640px){.bulk{left:12px;right:12px;transform:none;width:auto;bottom:10px;padding:10px}.bulk .inp{max-width:none;flex:1 1 28%;min-width:0}.tabs button{padding-inline:9px}dialog .sec{margin:0 12px 14px}.row.cr{grid-template-columns:minmax(0,1fr) auto}}
+
+.fails{position:fixed;right:16px;top:74px;z-index:40;background:var(--redb);border:1px solid var(--red);border-radius:12px;padding:10px 14px;max-width:min(420px,calc(100vw - 32px));font-size:14px;color:var(--red)}
+.fails div{display:flex;gap:12px;align-items:center;justify-content:space-between}.fails div+div{margin-top:8px}
