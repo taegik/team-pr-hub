@@ -1,0 +1,44 @@
+/* 체험 모드: 실제 연동 스크립트(Code.gs)를 브라우저 메모리에서 그대로 실행합니다. 데이터는 저장되지 않습니다. */
+window.HubDemo = (function () {
+  function shims() {
+    const sheets = {}, props = {}, cache = {};
+    const val = v => (typeof v === "string" && v[0] === "'" ? v.slice(1) : v);
+    const mk = () => { const d = []; return {
+      appendRow: r => d.push(r.map(val)), setFrozenRows() {}, getLastRow: () => d.length, getMaxRows: () => 1e6, insertRowsAfter() {},
+      deleteRow: n => d.splice(n - 1, 1),
+      getDataRange: () => ({ getValues: () => d.map(r => r.slice()) }),
+      getRange: (r, c, h) => ({ setValues: v => { for (let i = 0; i < h; i++) d[r - 1 + i] = v[i].map(val); } })
+    }; };
+    const kst = (d, f) => { const s = new Date(d.getTime() + 9 * 36e5).toISOString(); return f === "yyyy-MM-dd" ? s.slice(0, 10) : s.slice(0, 19) + "+09:00"; };
+    const mac = (t, k) => { let h = 2166136261; for (const ch of t + k) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); return [0, 8, 16, 24].map(s => ((h >> s) & 255) - 128); };
+    const ss = { getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = mk()) };
+    return {
+      SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {} },
+      PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, setProperties: o => Object.assign(props, o) }) },
+      CacheService: { getScriptCache: () => ({ get: k => cache[k] ?? null, put: (k, v) => { cache[k] = v; } }) },
+      LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+      ContentService: { createTextOutput: t => ({ t, setMimeType() { return this; } }), MimeType: { JSON: 1 } },
+      Utilities: { formatDate: (d, z, f) => kst(d, f), getUuid: () => Math.random().toString(36).slice(2) + Date.now().toString(36), computeHmacSha256Signature: mac, Charset: { UTF_8: 1 } }
+    };
+  }
+  async function start() {
+    const res = await fetch("apps-script/Code.gs", { cache: "no-cache" });
+    if (!res.ok) throw new Error("체험 모드를 불러오지 못했습니다.");
+    const s = shims(), names = Object.keys(s);
+    const api = new Function(...names, (await res.text()) + "\nreturn { handle_, setPassword_, ensureSheets_, append_, week_, dayOf_, today_ };")(...names.map(n => s[n]));
+    api.ensureSheets_(); api.setPassword_("demo-demo");
+    const w = api.week_(api.today_()), add = n => { const d = new Date(api.today_() + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+    const P = ["팀원 A", "팀원 B", "팀원 C"], C = ["그룹", "계열사 1", "계열사 2"], T = ["상시", "보고", "행사"], G = ["PR", "HR", "CSR"];
+    api.append_("설정", P.map((p, i) => [p, "", G[i], C[i], T[i], ""]));
+    const token = api.handle_({ action: "login", password: "demo-demo" }).token;
+    const call = (action, x) => api.handle_(Object.assign({ action, token, user: "팀원 A" }, x));
+    [["분기 보도자료 초안 검토", [0], 0, "진행 중", 0], ["사내 행사 사진 정리", [1], -2, "시작 전", 1], ["주간 정기미팅 안건 취합", [0, 2], 1, "시작 전", 0],
+     ["뉴스 모니터링 결과 공유", [2], -1, "완료", 2], ["사회공헌 활동 결과 보고", [1, 2], 3, "진행 중", 1], ["신년 인사 메시지 준비", [0], 7, "시작 전", 0],
+     ["지난달 홍보 실적 집계", [1], -8, "완료", 2], ["영상 콘티 1차 피드백", [2], -6, "진행 중", 1]
+    ].forEach(([title, who, d, status, k], i) => call("save", { task: { id: "demo-" + i, title: "[예시] " + title, assignees: who.map(n => P[n]), due: add(d), week: api.week_(add(d)), status, category: G[k], company: C[k], type: T[k], memo: i ? "" : "체험용 예시 업무입니다." } }));
+    call("addComment", { taskId: "demo-0", text: "초안 확인했습니다. 인용문만 보완하면 됩니다.", user: "팀원 B" });
+    call("saveRule", { rule: { id: "demo", title: "[예시] 매주 정기미팅", assignees: P, day: 1, category: "PR", company: "그룹", type: "보고" } });
+    return { token, call: async q => JSON.parse(JSON.stringify(api.handle_(q))), week: w };
+  }
+  return { start };
+})();

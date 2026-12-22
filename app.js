@@ -1,0 +1,477 @@
+(function () {
+"use strict";
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const STATUS = ["시작 전", "진행 중", "완료", "취소"], DAYS = ["월", "화", "수", "목", "금", "토", "일"];
+const TABS = [["today", "오늘"], ["table", "업무 표"], ["board", "보드"], ["calendar", "캘린더"], ["report", "주간보고"], ["stats", "현황"]];
+const url = String((window.HUB_CONFIG || {}).apiUrl || "").trim();
+const store = {
+  get(k) { try { return localStorage.getItem("teamhub." + k) || ""; } catch (e) { return ""; } },
+  set(k, v) { try { v ? localStorage.setItem("teamhub." + k, v) : localStorage.removeItem("teamhub." + k); } catch (e) {} }
+};
+const S = { tab: "today", token: store.get("token"), user: store.get("user"), demo: null, tasks: [], comments: [], locks: {}, rules: [], recent: [],
+  config: { members: [], alias: {}, categories: [], companies: [], types: [], calendar: "" }, rev: undefined, busy: new Set(),
+  scope: "mine", group: "week", f: { q: "", who: "", status: "", category: "", company: "", week: "" }, month: "", gcal: false, period: "all", rep: { week: "", who: "", by: "company" } };
+
+/* ---------- 날짜 ---------- */
+const utc = s => { const [y, m, d] = s.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+const iso = d => d.toISOString().slice(0, 10);
+const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul" }).format(new Date());
+const addDays = (s, n) => { const d = utc(s); d.setUTCDate(d.getUTCDate() + n); return iso(d); };
+function weekOf(s) {
+  const d = utc(s); d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  return d.getUTCFullYear() + "-W" + String(Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 864e5 + 1) / 7)).padStart(2, "0");
+}
+function monday(w) { const d = new Date(Date.UTC(+w.slice(0, 4), 0, 4)); d.setUTCDate(d.getUTCDate() - (d.getUTCDay() || 7) + 1 + (+w.slice(6) - 1) * 7); return iso(d); }
+const shiftWeek = (w, n) => weekOf(addDays(monday(w), n * 7));
+const md = s => +s.slice(5, 7) + "/" + +s.slice(8);
+const dow = s => DAYS[(utc(s).getUTCDay() + 6) % 7];
+const weekLabel = w => w ? `${+w.slice(6)}주차 (${md(monday(w))}~${md(addDays(monday(w), 6))})` : "주차 미지정";
+const weekFull = w => w ? `${w.slice(0, 4)}년 ${weekLabel(w)}` : "주차 미지정";
+const when = s => s ? `${md(s.slice(0, 10))} ${s.slice(11, 16)}` : "";
+const open = t => t.status !== "완료" && t.status !== "취소";
+const late = t => open(t) && t.due && t.due < today();
+const locked = t => t.locked || !!S.locks[t.week];
+
+/* ---------- 통신 ---------- */
+async function api(action, data = {}) {
+  const q = { action, token: S.token, user: S.user, ...data };
+  if (S.demo) return S.demo.call({ ...q, token: S.demo.token });
+  const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 45000);
+  try {
+    const r = await fetch(url, { method: "POST", body: JSON.stringify(q), signal: ac.signal, redirect: "follow" });
+    if (!r.ok) throw 0;
+    const j = JSON.parse(await r.text());
+    if (j.code === "auth") { S.token = ""; store.set("token", ""); gate(); }
+    return j;
+  } catch (e) {
+    return { ok: false, code: "network", message: "구글 시트에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요." };
+  } finally { clearTimeout(timer); }
+}
+function sync(text, err) { const e = $("#sync"); e.textContent = text; e.classList.toggle("err", !!err); }
+let loading = null, polls = 0;
+function load(force) {
+  if (loading) return loading;
+  loading = (async () => {
+    if (force) sync("불러오는 중");
+    const r = await api("load", { rev: S.rev, force: !!force });
+    if (!r.ok) { sync("연결 안 됨 · 이전 내용 표시 중", true); if (force) toast(r.message, true); return false; }
+    if (!r.same) {
+      ["tasks", "comments", "locks", "rules", "recent", "config", "rev"].forEach(k => { S[k] = r[k]; });
+      filters();
+      if (!force && document.activeElement && document.activeElement.matches("#view select")) S.wait = true;
+      else if (S.tab !== "report") render();
+    }
+    sync(`${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준`);
+    return true;
+  })().finally(() => { loading = null; });
+  return loading;
+}
+async function reload() { if (loading) await loading; return load(true); }
+setInterval(() => { if (!document.hidden && !$("#app").hidden) load(++polls % 10 === 0); }, 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").hidden) load(); });
+
+function toast(text, bad) {
+  const e = document.createElement("div"); e.textContent = text; if (bad) e.className = "bad";
+  /* 열린 창 위에도 보이도록 가장 위 창 안에 표시 */
+  const box = $("#toasts"), top = $("#ask").open ? $("#ask") : $("#dlg").open ? $("#dlg") : document.body;
+  top.append(box); box.replaceChildren(e); setTimeout(() => e.remove(), bad ? 6000 : 3000);
+}
+function ask(title, text, yes, red) {
+  const d = $("#ask");
+  document.body.append($("#toasts"));
+  d.innerHTML = `<div class="db"><h2 style="font-size:18px;margin-bottom:6px">${esc(title)}</h2><p>${esc(text)}</p></div><div class="df"><div><button class="btn ghost" data-v="">취소</button><button class="btn ${red ? "red" : "main"}" data-v="1">${esc(yes)}</button></div></div>`;
+  d.returnValue = "";
+  d.showModal();
+  return new Promise(ok => { d.onclick = e => { const b = e.target.closest("[data-v]"); if (b) d.close(b.dataset.v); }; d.onclose = () => ok(d.returnValue === "1"); });
+}
+
+/* ---------- 입장 ---------- */
+function gate() {
+  $("#app").hidden = true; if ($("#dlg").open) { dirty = null; $("#dlg").close(); }
+  const g = $("#gate"), logo = `<img src="icons/symbol.png" alt="">`;
+  if (!url) {
+    g.innerHTML = `<div class="card gate">${logo}<h1>Team PR 업무 협업툴</h1><p>구글 시트 연결을 준비하고 있습니다. 연결 전에는 예시 업무로 기능을 둘러볼 수 있습니다.</p><button class="btn main" data-act="demo">체험해 보기</button></div>`;
+  } else if (!S.token) {
+    g.innerHTML = `<form class="card gate" id="login">${logo}<h1>Team PR 업무 협업툴</h1><p>팀 비밀번호를 입력해 주세요.</p><div id="lerr"></div><label class="f"><span>팀 비밀번호</span><input class="inp" type="password" id="pw" autocomplete="current-password" required></label><button class="btn main">들어가기</button><button type="button" class="btn ghost" data-act="demo">체험해 보기</button></form>`;
+    $("#pw").focus();
+    $("#login").onsubmit = async e => {
+      e.preventDefault(); const b = $("#login .main"); b.disabled = true; b.textContent = "확인하는 중";
+      const r = await api("login", { password: $("#pw").value });
+      if (r.ok) { S.token = r.token; store.set("token", r.token); enter(); return; }
+      b.disabled = false; b.textContent = "들어가기"; $("#lerr").innerHTML = `<div class="msg" role="alert">${esc(r.message)}</div>`;
+    };
+  } else enter();
+}
+async function enter() {
+  $("#gate").innerHTML = `<div class="card gate"><p style="margin:0" role="status">업무를 불러오는 중입니다.</p></div>`;
+  S.rev = undefined;
+  if (!await reload()) {
+    if (S.token || S.demo) $("#gate").innerHTML = `<div class="card gate"><h1>불러오지 못했습니다</h1><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p><button class="btn main" data-act="retry">다시 시도</button></div>`;
+    return;
+  }
+  if (!S.user) return whoami();
+  start();
+}
+function whoami() {
+  $("#app").hidden = true;
+  $("#gate").innerHTML = `<form class="card gate" id="who"><h1>누구신가요?</h1><p>댓글과 변경 이력에 표시됩니다. 이 기기에서는 한 번만 고르면 됩니다.</p><div class="ppl">${S.config.members.map(m => `<label><input type="radio" name="m" value="${esc(m)}"><span>${esc(m)}</span></label>`).join("")}</div><label class="f"><span>${S.config.members.length ? "목록에 없으면 직접 입력" : "이름"}</span><input class="inp" id="nm" maxlength="40"></label><button class="btn main">시작하기</button></form>`;
+  $("#who").onsubmit = e => {
+    e.preventDefault(); const n = $("#nm").value.trim() || ($("#who :checked") || {}).value;
+    if (!n) return toast("이름을 고르거나 입력해 주세요.", true);
+    S.user = n; if (!S.demo) store.set("user", n); start();
+  };
+}
+function start() { $("#gate").innerHTML = ""; $("#app").hidden = false; $("#demoBar").hidden = !S.demo; sync(S.user); filters(); render(); }
+
+/* ---------- 화면 ---------- */
+const uniq = a => [...new Set(a.filter(Boolean))];
+const opts = {
+  who: () => uniq([...S.config.members, ...S.tasks.flatMap(t => t.assignees)]),
+  category: () => uniq([...S.config.categories, ...S.tasks.map(t => t.category)]),
+  company: () => uniq([...S.config.companies, ...S.tasks.map(t => t.company)]),
+  type: () => uniq([...S.config.types, ...S.tasks.map(t => t.type)]),
+  week: () => uniq(S.tasks.map(t => t.week)).sort().reverse()
+};
+const options = (list, cur, first, label = x => x) => (first != null ? `<option value="">${esc(first)}</option>` : "") + list.map(x => `<option value="${esc(x)}"${x === cur ? " selected" : ""}>${esc(label(x))}</option>`).join("");
+const stSel = t => `<select class="st" data-s="${esc(t.status)}" data-st="${esc(t.id)}" aria-label="${esc(t.title)} 상태"${locked(t) || S.busy.has(t.id) ? " disabled" : ""}>${options(STATUS, t.status)}</select>`;
+const dueTxt = t => t.due ? `<span class="due${late(t) ? " late" : ""}">${md(t.due)}(${dow(t.due)})${late(t) ? " 지연" : ""}</span>` : `<span class="due">마감일 없음</span>`;
+const nCm = t => { const n = S.comments.filter(c => c.taskId === t.id).length; return n ? ` <span class="cm">댓글 ${n}</span>` : ""; };
+const lk = t => locked(t) ? ` <span class="lock">잠금</span>` : "";
+const byDue = (a, b) => (a.due || "9999").localeCompare(b.due || "9999") || a.title.localeCompare(b.title, "ko");
+
+function filters() {
+  const f = S.f, box = $("#filters");
+  if (!box.innerHTML) box.innerHTML = `<input type="search" data-f="q" placeholder="업무명, 메모, 담당자 검색" aria-label="검색">` + ["who", "status", "category", "company", "week"].map(k => `<select data-f="${k}" aria-label="${{ who: "담당자", status: "상태", category: "구분", company: "계열사", week: "주차" }[k]}"></select>`).join("") + `<button class="btn ghost" data-act="clearFilters">초기화</button>`;
+  const lists = { who: [opts.who(), "전체 담당자"], status: [STATUS, "전체 상태"], category: [opts.category(), "전체 구분"], company: [opts.company(), "전체 계열사"], week: [opts.week(), "전체 주차", weekFull] };
+  Object.entries(lists).forEach(([k, [l, first, lab]]) => { const e = $(`[data-f=${k}]`, box); if (document.activeElement !== e) e.innerHTML = options(l, f[k], first, lab); });
+}
+function filtered() {
+  const f = S.f, q = f.q.trim().toLowerCase();
+  return S.tasks.filter(t => (!q || [t.title, t.memo, t.assignees.join(" "), t.category, t.company, t.type].join(" ").toLowerCase().includes(q)) && (!f.who || t.assignees.includes(f.who)) && ["status", "category", "company", "week"].every(k => !f[k] || t[k] === f[k]));
+}
+function render() {
+  $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-tab="${k}"${k === S.tab ? ' aria-current="page"' : ""}>${l}</button>`).join("");
+  $("#filters").hidden = S.tab !== "table" && S.tab !== "board";
+  const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : "");
+  S.wait = false;
+  $("#view").innerHTML = views[S.tab]();
+  if (key && $("#view " + key)) $("#view " + key).focus({ preventScroll: true });
+  if (S.tab === "report") fillReport();
+}
+const rowHtml = t => `<div class="row"><button class="t" data-open="${esc(t.id)}">${esc(t.title)}${nCm(t)}${lk(t)}<small>${esc([t.company, t.category, t.assignees.join(", ")].filter(Boolean).join(" · "))}</small></button>${dueTxt(t)}${stSel(t)}</div>`;
+const section = (title, list, empty) => list.length || empty ? `<section class="card sec"><h2>${title} <span class="n">${list.length}</span></h2>${list.map(rowHtml).join("") || `<div class="empty">${empty}</div>`}</section>` : "";
+const feed = (list, title) => list.map(h => `<div>${title && h.title ? `<strong>${esc(h.title)}</strong>` : ""}<p>${esc(h.text)}</p><small>${esc(h.user)} · ${esc(when(h.at))}</small></div>`).join("");
+
+const views = {
+  today() {
+    const d = today(), w = weekOf(d), mine = S.tasks.filter(t => S.scope === "all" || t.assignees.includes(S.user));
+    const lateL = mine.filter(late).sort(byDue), now = mine.filter(t => open(t) && t.due === d).sort(byDue);
+    const rest = mine.filter(t => open(t) && !late(t) && t.due !== d && t.week === w).sort(byDue), done = mine.filter(t => t.status === "완료" && t.week === w).sort(byDue);
+    const next = mine.filter(t => open(t) && t.week === shiftWeek(w, 1) && !late(t)).sort(byDue);
+    return `<div class="head"><div><h1>${+d.slice(5, 7)}월 ${+d.slice(8)}일 ${dow(d)}요일</h1><p>${weekFull(w)}</p></div><div class="seg"><button data-scope="mine" aria-pressed="${S.scope === "mine"}">내 업무</button><button data-scope="all" aria-pressed="${S.scope === "all"}">팀 전체</button></div></div>
+    <div class="kpis"><div class="${lateL.length ? "late" : ""}"><span>지연</span><b>${lateL.length}</b></div><div><span>오늘 마감</span><b>${now.length}</b></div><div><span>이번 주 남음</span><b>${rest.length}</b></div><div><span>이번 주 완료</span><b>${done.length}</b></div></div>
+    <div class="two"><div>${section("지연", lateL)}${section("오늘 마감", now, "오늘 마감인 업무가 없습니다.")}${section("이번 주 남은 업무", rest)}${section("다음 주 업무", next)}${section("이번 주 완료", done)}</div>
+    <section class="card sec"><h2>최근 변경</h2><div class="feed">${feed(S.recent.slice(0, 8), true) || `<div class="empty">아직 변경 기록이 없습니다.</div>`}</div></section></div>`;
+  },
+  table() {
+    const list = filtered(), g = {}, w = weekOf(today());
+    list.forEach(t => { const k = S.group === "who" ? (t.assignees.length ? t.assignees : [""]) : [t[S.group] || ""]; k.forEach(x => (g[x] ||= []).push(t)); });
+    let keys = Object.keys(g);
+    if (S.group === "week") keys.sort((a, b) => b.localeCompare(a)); else if (S.group === "status") keys.sort((a, b) => STATUS.indexOf(a) - STATUS.indexOf(b)); else keys.sort((a, b) => !a - !b || a.localeCompare(b, "ko"));
+    return `<div class="bar"><div>${list.length}건 <select class="inp" data-group aria-label="묶어 보기">${[["week", "주차별"], ["status", "상태별"], ["company", "계열사별"], ["category", "구분별"], ["who", "담당자별"]].map(([v, l]) => `<option value="${v}"${v === S.group ? " selected" : ""}>${l} 묶기</option>`).join("")}</select></div><div><button class="btn ghost sm" data-act="rollover">미완료 이월</button><button class="btn ghost sm" data-act="locks">주차 잠금</button></div></div>` +
+    (keys.map(k => `<section class="card sec"><div class="sh">${esc(S.group === "week" ? weekFull(k) : k || "미지정")} <span class="n">${g[k].length}</span>${S.group === "week" && k === w ? '<span class="cm">이번 주</span>' : ""}${S.group === "week" && S.locks[k] ? '<span class="lock">잠금</span>' : ""}</div><table><thead><tr><th>업무명</th><th style="width:17%">담당자</th><th style="width:13%">마감일</th><th style="width:14%">계열사</th><th style="width:8%">구분</th><th style="width:9%">종류</th><th style="width:96px">상태</th></tr></thead><tbody>${g[k].sort(byDue).map(t => `<tr><td><button class="t" data-open="${esc(t.id)}">${esc(t.title)}</button>${nCm(t)}${lk(t)}</td><td>${esc(t.assignees.join(", "))}</td><td>${dueTxt(t)}</td><td>${esc(t.company)}</td><td>${esc(t.category)}</td><td class="last">${esc(t.type)}</td><td class="s">${stSel(t)}</td></tr>`).join("")}</tbody></table></section>`).join("") ||
+    `<div class="card empty">${S.tasks.length ? "조건에 맞는 업무가 없습니다. 필터를 초기화해 보세요." : `아직 등록된 업무가 없습니다.<br><br><button class="btn main" data-act="newTask">새 업무 등록</button> <button class="btn ghost" data-act="csv">노션 CSV 가져오기</button>`}</div>`);
+  },
+  board() {
+    const list = filtered();
+    return `<div class="board">${STATUS.map(s => { const l = list.filter(t => t.status === s).sort((a, b) => open(a) ? byDue(a, b) : byDue(b, a)); return `<section class="col" data-col="${s}"><h2>${s} <span class="n" style="color:var(--mut)">${l.length}</span></h2>${l.slice(0, 60).map(t => `<article class="tk" data-id="${esc(t.id)}" draggable="${!locked(t)}"><button class="t" data-open="${esc(t.id)}">${esc(t.title)}</button><p>${esc([t.company, t.assignees.join(", ")].filter(Boolean).join(" · "))}${nCm(t)}${lk(t)}</p><footer>${dueTxt(t)}${stSel(t)}</footer></article>`).join("")}${l.length > 60 ? `<p class="empty">최근 60건만 표시합니다. 주차 필터로 좁혀 보세요.</p>` : ""}</section>`; }).join("")}</div>`;
+  },
+  calendar() {
+    const m = S.month ||= today().slice(0, 7), first = m + "-01", from = addDays(first, -((utc(first).getUTCDay() + 6) % 7));
+    const nextM = addDays(m + "-28", 7).slice(0, 7), n = Math.ceil((utc(nextM + "-01") - utc(from)) / 864e5 / 7) * 7, by = {};
+    S.tasks.forEach(t => { if (t.due) (by[t.due] ||= []).push(t); });
+    const cal = S.config.calendar, okCal = /^https:\/\/calendar\.google\.com\/calendar\/(u\/\d+\/)?embed\?/.test(cal);
+    const head = `<div class="head"><h1>${S.gcal ? "팀 구글 캘린더" : `${m.slice(0, 4)}년 ${+m.slice(5)}월`}</h1><div class="top-act">${S.gcal ? "" : `<button class="btn ghost" data-mon="-1">이전 달</button><button class="btn ghost" data-mon="0">오늘</button><button class="btn ghost" data-mon="1">다음 달</button>`}${okCal ? `<button class="btn ghost" data-act="gcal">${S.gcal ? "업무 마감" : "구글 캘린더"}</button>` : ""}</div></div>`;
+    if (S.gcal && okCal) return head + `<div class="card sec"><iframe class="gcal" src="${esc(cal)}" title="팀 구글 캘린더"></iframe></div>`;
+    return head + `<div class="card cal">${DAYS.map(x => `<div class="dw">${x}</div>`).join("")}${Array.from({ length: n }, (_, i) => { const d = addDays(from, i), l = (by[d] || []).sort((a, b) => open(b) - open(a)); return `<div class="d${d.slice(0, 7) !== m ? " off" : ""}${d === today() ? " now" : ""}"><span>${+d.slice(8)}</span>${l.slice(0, 4).map(t => `<button class="chip" data-s="${esc(t.status)}" data-open="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</button>`).join("")}${l.length > 4 ? `<button class="chip" data-day="${d}">외 ${l.length - 4}건</button>` : ""}</div>`; }).join("")}</div>`;
+  },
+  report() {
+    const r = S.rep; r.week ||= weekOf(today());
+    const ws = Array.from({ length: 14 }, (_, i) => shiftWeek(weekOf(today()), 1 - i));
+    return `<div class="head"><div><h1>주간보고</h1><p>내용을 고친 뒤 복사해 메일이나 단톡방에 붙여 넣으세요. 고친 내용은 저장되지 않습니다.</p></div><button class="btn main" data-act="copyRep">복사하기</button></div><div class="filters"><select data-r="week" aria-label="주차">${options(uniq([...ws, r.week]), r.week, null, weekFull)}</select><select data-r="by" aria-label="묶는 기준"><option value="company"${r.by === "company" ? " selected" : ""}>계열사별</option><option value="who"${r.by === "who" ? " selected" : ""}>담당자별</option></select><select data-r="who" aria-label="담당자">${options(opts.who(), r.who, "팀 전체")}</select><button class="btn ghost" data-act="remake">다시 만들기</button></div><div class="card"><textarea class="rep" id="rep" aria-label="주간보고 내용" spellcheck="false"></textarea></div>`;
+  },
+  stats() {
+    const d = today(), y = d.slice(0, 4), from = { all: "", year: y + "-W01", w4: shiftWeek(weekOf(d), -3) }[S.period];
+    const l = S.tasks.filter(t => !from || (t.week >= from && (S.period !== "w4" || t.week <= weekOf(d)) && (S.period !== "year" || t.week.startsWith(y))));
+    const valid = l.filter(t => t.status !== "취소"), done = l.filter(t => t.status === "완료").length;
+    const block = (title, f) => { const g = {}; valid.forEach(t => [].concat(f(t)).forEach(k => { const x = g[k || "미지정"] ||= [0, 0]; x[1]++; if (t.status === "완료") x[0]++; })); const e = Object.entries(g).sort((a, b) => b[1][1] - a[1][1]), mx = e.length ? e[0][1][1] : 1; return `<section class="card sec"><h2>${title}</h2><div class="bars">${e.map(([k, [a, b]]) => `<div class="b"><span>${esc(k)}</span><i><u style="width:${a / mx * 100}%"></u><s style="width:${(b - a) / mx * 100}%"></s></i><em>${a} / ${b}건</em></div>`).join("") || `<div class="empty">표시할 업무가 없습니다.</div>`}</div><div class="leg"><u></u>완료<s></s>미완료</div></section>`; };
+    return `<div class="head"><div><h1>완료 현황</h1><p>취소 업무는 완료율과 그래프에서 제외합니다.</p></div><div class="seg">${[["all", "전체"], ["year", "올해"], ["w4", "최근 4주"]].map(([k, t]) => `<button data-period="${k}" aria-pressed="${S.period === k}">${t}</button>`).join("")}</div></div><div class="kpis"><div><span>전체</span><b>${l.length}</b></div><div><span>완료율</span><b>${valid.length ? Math.round(done / valid.length * 100) : 0}%</b></div><div><span>진행 중</span><b>${l.filter(t => t.status === "진행 중").length}</b></div><div><span>시작 전 / 취소</span><b>${l.filter(t => t.status === "시작 전").length} / ${l.length - valid.length}</b></div></div><div class="stats">${block("담당자", t => t.assignees.length ? t.assignees : [""])}${block("계열사", t => t.company)}${block("구분", t => t.category)}${block("종류", t => t.type)}</div>`;
+  }
+};
+
+function reportText() {
+  const { week: w, who, by } = S.rep, nx = shiftWeek(w, 1), l = S.tasks.filter(t => !who || t.assignees.includes(who)), g = {};
+  const put = (t, k, note) => (by === "who" ? (who ? [who] : t.assignees.length ? t.assignees : ["담당자 미지정"]) : [t.company || "계열사 미지정"]).forEach(n => ((g[n] ||= { a: [], b: [], c: [], d: [] })[k]).push([t, note]));
+  l.forEach(t => {
+    if (t.status === "완료" && t.week === w) put(t, "a");
+    else if (t.status === "진행 중" && t.week && t.week <= w) put(t, "b", t.due && t.due < monday(w) ? "지난주부터 진행" : "");
+    else if (t.status === "시작 전" && t.week === w) put(t, "d");
+    else if (open(t) && t.week === nx) put(t, "c");
+  });
+  const line = ([t, note]) => { const x = [by === "who" ? t.company : t.assignees.join(", "), t.due && md(t.due), note].filter(Boolean).join(", "); return `  - ${t.title}${x ? ` (${x})` : ""}`; };
+  const order = by === "who" ? opts.who() : opts.company(), pos = k => { const i = order.indexOf(k); return i < 0 ? 999 : i; };
+  const body = Object.keys(g).sort((a, b) => pos(a) - pos(b)).map(k => `■ ${k}\n` + [["a", "금주 완료"], ["b", "진행 중"], ["d", "금주 시작 전"], ["c", "차주 예정"]].filter(([x]) => g[k][x].length).map(([x, n]) => `○ ${n}\n${g[k][x].sort((p, q) => byDue(p[0], q[0])).map(line).join("\n")}`).join("\n")).join("\n\n");
+  return `[Team PR 주간보고] ${weekFull(w)}${who ? " - " + who : ""}\n\n${body || "해당 주차에 등록된 업무가 없습니다."}`;
+}
+function fillReport() { $("#rep").value = reportText(); }
+
+/* ---------- 업무 창 ---------- */
+let dirty = null;
+function show(html, wide) { const d = $("#dlg"); document.body.append($("#toasts")); d.className = wide ? "wide" : ""; d.innerHTML = html; dirty = null; if (!d.open) d.showModal(); d.scrollTop = 0; }
+const dh = t => `<div class="dh"><h2>${esc(t)}</h2><button class="btn ghost sm" data-act="closeDlg">닫기</button></div>`;
+async function closeDlg() { if (dirty && dirty() && !await ask("저장하지 않고 닫을까요?", "입력한 내용이 사라집니다.", "닫기", true)) return; dirty = null; document.body.append($("#toasts")); $("#dlg").close(); }
+$("#dlg").addEventListener("cancel", e => { e.preventDefault(); closeDlg(); });
+
+const newId = p => p + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const ppl = (sel) => `<div class="ppl">${uniq([...opts.who(), ...sel]).map(n => `<label><input type="checkbox" name="who" value="${esc(n)}"${sel.includes(n) ? " checked" : ""}><span>${esc(n)}</span></label>`).join("") || "구글 시트 '설정' 탭에 담당자를 적어 주세요."}</div>`;
+const sel3 = t => `<div class="g3">${[["company", "계열사"], ["category", "구분"], ["type", "종류"]].map(([k, l]) => `<label class="f"><span>${l}</span><select class="inp" name="${k}">${options(uniq([...opts[k](), t[k]]), t[k], "선택 안 함")}</select></label>`).join("")}</div>`;
+function weekOpts(cur) { const n = weekOf(today()); return options(uniq([cur, ...Array.from({ length: 26 }, (_, i) => shiftWeek(n, i - 8))]).sort(), cur, "미지정", weekFull); }
+
+function editTask(t) {
+  const isNew = !t;
+  t ||= { id: newId("t"), title: "", assignees: S.user && opts.who().includes(S.user) ? [S.user] : [], due: today(), status: "시작 전", category: "", company: "", type: "", week: weekOf(today()), locked: false, memo: "", files: ["", "", "", ""], version: 0 };
+  const wl = !!S.locks[t.week], ro = wl || t.locked;
+  show(`${dh(isNew ? "새 업무" : "업무 상세")}<div class="${isNew ? "" : "edit"}"><form id="tf" class="db"><div id="terr"></div>${wl ? `<div class="msg warn">잠긴 주차의 업무입니다. 고치려면 업무 표의 [주차 잠금]에서 먼저 해제해 주세요.</div>` : t.locked ? `<div class="msg warn">잠긴 업무입니다. 고치려면 아래 '업무 잠금'을 해제하고 저장해 주세요.</div>` : ""}
+  <label class="f"><span>업무명</span><input class="inp" name="title" maxlength="300" value="${esc(t.title)}" required></label>
+  <div class="g3"><label class="f"><span>상태</span><select class="inp" name="status">${options(STATUS, t.status)}</select></label><label class="f"><span>마감일</span><input class="inp" type="date" name="due" value="${esc(t.due)}"></label><label class="f"><span>주차</span><select class="inp" name="week">${weekOpts(t.week)}</select></label></div>
+  <div class="lb">담당자</div>${ppl(t.assignees)}${sel3(t)}
+  <label class="f"><span>메모</span><textarea class="inp" name="memo" rows="5">${esc(t.memo)}</textarea></label>
+  <div class="lb">첨부 링크</div>${t.files.map((f, i) => `<div class="f" style="margin-bottom:7px;display:flex;gap:7px"${i && !f && !t.files[i - 1] ? " hidden" : ""}><input class="inp" type="url" name="file" placeholder="https://" aria-label="첨부 링크 ${i + 1}" value="${esc(f)}">${/^https?:\/\//i.test(f) ? `<a class="btn ghost" href="${esc(f)}" target="_blank" rel="noopener noreferrer">열기</a>` : ""}</div>`).join("")}
+  <label class="ck"><input type="checkbox" name="locked"${t.locked ? " checked" : ""}><span>업무 잠금<small>실수로 고치거나 지우지 못하게 합니다.</small></span></label></form>
+  ${isNew ? "" : `<aside class="side"><div class="seg" style="margin-bottom:8px"><button data-side="c" aria-pressed="true">댓글</button><button data-side="h" aria-pressed="false">변경 이력</button></div><div id="side"></div></aside>`}</div>
+  <div class="df">${isNew ? "" : `<button class="btn txt" id="tdel"${ro ? " disabled" : ""}>삭제</button>`}<div><button class="btn ghost" data-act="closeDlg">취소</button><button class="btn main" id="tsave"${wl ? " disabled" : ""}>저장</button></div></div>`, !isNew);
+  const form = $("#tf"), read = () => { const f = new FormData(form); return { ...t, title: f.get("title").trim(), status: f.get("status"), due: f.get("due"), week: f.get("week"), assignees: f.getAll("who"), company: f.get("company"), category: f.get("category"), type: f.get("type"), memo: f.get("memo").trim(), files: f.getAll("file").map(x => x.trim()), locked: f.get("locked") === "on" }; };
+  const begin = JSON.stringify(read());
+  dirty = () => JSON.stringify(read()) !== begin || !!($("#ctext") && $("#ctext").value.trim());
+  form.elements.due.onchange = e => { if (e.target.value) { const w = weekOf(e.target.value), s = form.elements.week; if (![...s.options].some(o => o.value === w)) s.insertAdjacentHTML("beforeend", options([w], w, null, weekFull)); s.value = w; } };
+  form.addEventListener("input", e => { if (e.target.name === "file" && e.target.value) { const n = e.target.parentNode.nextElementSibling; if (n && n.querySelector("[name=file]")) n.hidden = false; } });
+  const err = h => { $("#terr").innerHTML = h; $("#dlg").scrollTop = 0; };
+  const save = async () => {
+    if ($("#tsave").disabled) return;
+    const n = read(), b = $("#tsave");
+    if (!n.title) { err(`<div class="msg" role="alert">업무명을 입력해 주세요.</div>`); form.elements.title.focus(); return; }
+    if (n.files.some(f => f && !/^https?:\/\//i.test(f))) return err(`<div class="msg" role="alert">첨부 링크는 https:// 로 시작하는 주소만 넣을 수 있습니다.</div>`);
+    const draft = $("#ctext") && $("#ctext").value.trim();
+    b.disabled = true; b.textContent = "저장하는 중";
+    const r = await api("save", { task: n });
+    if (!b.isConnected) return;
+    b.disabled = false; b.textContent = "저장";
+    if (r.ok || (r.code === "conflict" && same(r.task, n))) {
+      put(r.task); render(); toast(isNew ? "업무를 등록했습니다." : "업무를 저장했습니다."); reload();
+      if (draft) { editTask(r.task); $("#ctext").value = draft; toast("작성 중인 댓글은 아직 등록되지 않았습니다."); } else { dirty = null; closeDlg(); }
+      return;
+    }
+    if (r.code === "conflict") {
+      const cur = r.task, L = { title: "업무명", status: "상태", due: "마감일", week: "주차", assignees: "담당자", company: "계열사", category: "구분", type: "종류", memo: "메모", files: "첨부", locked: "잠금" };
+      const d = Object.keys(L).filter(k => String(cur[k]) !== String(n[k])).map(k => L[k]).join(", ");
+      err(`<div class="msg" role="alert"><strong>${esc(r.message)}</strong><br>내가 입력한 내용과 다른 항목: ${esc(d)}<br><button type="button" class="btn ghost sm" id="useTheirs">최신 내용 불러오기</button><button type="button" class="btn red sm" id="useMine">내 내용으로 덮어쓰기</button></div>`);
+      $("#useTheirs").onclick = async e => { e.target.disabled = true; put(cur); await reload(); editTask(S.tasks.find(x => x.id === cur.id) || cur); };
+      $("#useMine").onclick = () => { t.version = cur.version; err(""); save(); };
+      return;
+    }
+    err(`<div class="msg" role="alert">${esc(r.message)}</div>`);
+  };
+  t = { ...t };
+  $("#tsave").onclick = save; form.onsubmit = e => { e.preventDefault(); if (!wl) save(); };
+  if (isNew) { form.elements.title.focus(); return; }
+  $("#tdel").onclick = async () => {
+    if (!await ask("이 업무를 삭제할까요?", `'${t.title}'을 삭제합니다. 화면에서 되돌릴 수 없습니다.`, "삭제", true)) return;
+    const r = await api("remove", { id: t.id });
+    if (!r.ok) return err(`<div class="msg" role="alert">${esc(r.message)}</div>`);
+    S.tasks = S.tasks.filter(x => x.id !== t.id); dirty = null; closeDlg(); render(); toast("업무를 삭제했습니다."); reload();
+  };
+  side(t, "c");
+}
+const same = (a, b) => ["title", "status", "due", "week", "company", "category", "type", "memo", "locked"].every(k => a[k] === b[k]) && String(a.assignees) === String(b.assignees) && String(a.files) === String(b.files);
+function put(t) { const i = S.tasks.findIndex(x => x.id === t.id); if (i < 0) S.tasks.push(t); else S.tasks[i] = t; }
+async function side(t, tab) {
+  const box = $("#side"); $$("[data-side]").forEach(b => { b.setAttribute("aria-pressed", b.dataset.side === tab); b.onclick = () => side(t, b.dataset.side); });
+  if (tab === "h") {
+    box.dataset.tab = "h"; box.innerHTML = `<div class="empty">불러오는 중</div>`; const r = await api("history", { id: t.id });
+    if (box.isConnected && box.dataset.tab === "h") box.innerHTML = `<div class="feed">${r.ok ? feed(r.history) || `<div class="empty">변경 기록이 없습니다.</div>` : `<div class="empty">${esc(r.message)}</div>`}</div>`;
+    return;
+  }
+  box.dataset.tab = "c";
+  const l = S.comments.filter(c => c.taskId === t.id);
+  box.innerHTML = `<div class="feed">${l.map(c => `<div><p style="color:var(--ink)">${esc(c.text)}</p><small>${esc(c.user)} · ${esc(when(c.at))}${c.user === S.user ? ` · <button data-cdel="${esc(c.id)}" style="text-decoration:underline">삭제</button>` : ""}</small></div>`).join("") || `<div class="empty">아직 댓글이 없습니다.</div>`}</div><textarea class="inp" id="ctext" rows="3" maxlength="3000" placeholder="댓글을 입력하세요" aria-label="댓글"></textarea><button class="btn ghost" id="cadd" style="margin-top:8px;width:100%">댓글 등록</button>`;
+  const cid = newId("c");
+  $("#cadd").onclick = async e => {
+    const text = $("#ctext").value.trim(); if (!text) return $("#ctext").focus();
+    e.target.disabled = true; const r = await api("addComment", { id: cid, taskId: t.id, text });
+    if (!r.ok) { e.target.disabled = false; return toast(r.message, true); }
+    if (!S.comments.some(c => c.id === r.comment.id)) S.comments.push(r.comment);
+    if (box.isConnected) side(t, "c"); render();
+  };
+  $$("[data-cdel]", box).forEach(b => b.onclick = async () => {
+    if (!await ask("댓글을 삭제할까요?", "되돌릴 수 없습니다.", "삭제", true)) return;
+    const r = await api("removeComment", { id: b.dataset.cdel }); if (!r.ok) return toast(r.message, true);
+    S.comments = S.comments.filter(c => c.id !== b.dataset.cdel); side(t, "c"); render();
+  });
+}
+async function setStatus(id, status) {
+  const t = S.tasks.find(x => x.id === id); if (!t || t.status === status || S.busy.has(id)) return render();
+  if (locked(t)) { render(); return toast("잠긴 업무는 상태를 바꿀 수 없습니다.", true); }
+  S.busy.add(id); put({ ...t, status }); render();
+  const r = await api("save", { task: { ...t, status } });
+  S.busy.delete(id);
+  if (r.ok) { put(r.task); render(); toast(`'${status}'${status === "완료" || status === "취소" ? "로" : "으로"} 바꿨습니다.`); }
+  else { put(r.task || t); render(); toast(r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, true); }
+  reload();
+}
+
+/* ---------- 관리 ---------- */
+const actions = {
+  refresh: () => load(true), newTask: () => editTask(), closeDlg,
+  retry: () => enter(),
+  async demo() { try { S.demo = await window.HubDemo.start(); S.keep = S.user; S.user = "팀원 A"; S.tab = "today"; enter(); } catch (e) { S.demo = null; toast(e.message, true); } },
+  leaveDemo: () => location.reload(),
+  clearFilters() { Object.keys(S.f).forEach(k => { S.f[k] = ""; }); $("[data-f=q]").value = ""; filters(); render(); },
+  gcal() { S.gcal = !S.gcal; render(); },
+  remake: fillReport,
+  async copyRep() { const e = $("#rep"); try { await navigator.clipboard.writeText(e.value); } catch (x) { e.select(); if (!document.execCommand("copy")) return toast("복사하지 못했습니다. 내용을 직접 선택해 복사해 주세요.", true); } toast("주간보고를 복사했습니다."); },
+  openAdmin() {
+    const li = (t, s, a, b) => `<div class="li"><div><strong>${t}</strong><small>${s}</small></div><button class="btn ghost sm" data-act="${a}">${b}</button></div>`;
+    show(dh("관리") + `<div class="db">${li("내 이름", esc(S.user), "changeName", "바꾸기")}${li("반복 업무", `매주 자동 등록 ${S.rules.filter(r => r.active).length}건`, "rules", "열기")}${li("미완료 이월", "끝나지 않은 업무를 다른 주차로 넘깁니다.", "rollover", "열기")}${li("주차 잠금", "마감한 주차를 고치지 못하게 합니다.", "locks", "열기")}${li("노션 CSV 가져오기", "같은 파일을 다시 올려도 중복 등록되지 않습니다.", "csv", "파일 선택")}${li("CSV 내보내기", `업무 ${S.tasks.length}건`, "exportCsv", "내려받기")}${S.demo ? "" : li("로그아웃", "이 기기에서 비밀번호를 다시 입력합니다.", "logout", "로그아웃")}<div class="msg info" style="margin:14px 0 0">담당자, 구분, 계열사, 종류 목록은 구글 시트의 '설정' 탭에서 바꿉니다.</div></div>`);
+  },
+  changeName() { $("#dlg").close(); whoami(); },
+  logout() { S.token = ""; store.set("token", ""); location.reload(); },
+  locks() {
+    const n = weekOf(today()), ws = uniq([n, ...opts.week(), ...Object.keys(S.locks)]).sort().reverse();
+    show(dh("주차 잠금") + `<div class="db"><p style="margin-bottom:8px">잠근 주차의 업무는 수정, 삭제, 이월할 수 없습니다.</p>${ws.map(w => `<div class="li"><div><strong>${weekFull(w)}</strong><small>업무 ${S.tasks.filter(t => t.week === w).length}건${S.locks[w] ? " · 잠금 중" : ""}</small></div><button class="btn ghost sm" data-lock="${w}">${S.locks[w] ? "잠금 해제" : "잠그기"}</button></div>`).join("")}</div>`);
+  },
+  rollover() {
+    const n = weekOf(today()), l = S.tasks.filter(t => open(t) && t.week && t.week < n || (open(t) && t.week === n)).sort((a, b) => a.week.localeCompare(b.week) || byDue(a, b));
+    show(dh("미완료 이월") + `<div class="db"><label class="f"><span>넘길 주차</span><select class="inp" id="rw">${options([n, shiftWeek(n, 1), shiftWeek(n, 2)], n, null, weekFull)}</select></label><label class="ck"><input type="checkbox" id="rd" checked><span>마감일도 옮기기<small>같은 요일로 바뀝니다. 예: 지난주 수요일은 넘긴 주의 수요일</small></span></label><div id="rl"></div></div><div class="df"><div><button class="btn ghost" data-act="closeDlg">취소</button><button class="btn main" id="rgo">이월하기</button></div></div>`);
+    const list = () => { const w = $("#rw").value, x = l.filter(t => t.week < w); $("#rl").innerHTML = x.map(t => `<label class="ck"><input type="checkbox" value="${esc(t.id)}"${locked(t) ? " disabled" : " checked"}><span>${esc(t.title)}<small>${weekLabel(t.week)} · ${esc(t.assignees.join(", ") || "담당자 없음")} · ${t.status}${locked(t) ? " · 잠겨 있어 넘길 수 없음" : ""}</small></span></label>`).join("") || `<div class="empty">넘길 미완료 업무가 없습니다.</div>`; $("#rgo").disabled = !$("#rl input:checked"); };
+    $("#rw").onchange = list; $("#rl").onchange = () => { $("#rgo").disabled = !$("#rl input:checked"); }; list();
+    $("#rgo").onclick = async e => {
+      e.target.disabled = true; const r = await api("rollover", { week: $("#rw").value, moveDue: $("#rd").checked, ids: $$("#rl input:checked").map(i => i.value) });
+      if (!r.ok) { e.target.disabled = false; return toast(r.message, true); }
+      closeDlg(); toast(`${r.moved}건을 넘겼습니다.${r.skipped ? ` ${r.skipped}건은 잠겼거나 이미 끝나 제외했습니다.` : ""}`); reload();
+    };
+  },
+  rules() {
+    show(dh("반복 업무") + `<div class="db"><p style="margin-bottom:8px">매주 팀원이 처음 접속할 때 이번 주 업무가 한 번 등록됩니다.</p>${S.rules.map(r => `<div class="li"><div><strong>${esc(r.title)}</strong><small>매주 ${DAYS[r.day - 1]}요일 · ${esc(r.assignees.join(", ") || "담당자 없음")}${r.active ? "" : " · 멈춤"}</small></div><button class="btn ghost sm" data-rule="${esc(r.id)}">수정</button></div>`).join("") || `<div class="empty">등록된 반복 업무가 없습니다.</div>`}</div><div class="df"><div><button class="btn main" data-rule="">반복 업무 추가</button></div></div>`);
+  },
+  csv: () => $("#csvFile").click(),
+  exportCsv() {
+    const q = v => `"${String(v ?? "").replace(/^([=+\-@\t])/, "'$1").replace(/"/g, '""')}"`;
+    const rows = [["업무명", "담당자", "마감일", "상태", "구분", "계열사", "종류", "주차", "주차잠금", "메모", "Files1", "Files2", "Files3", "Files4"], ...S.tasks.map(t => [t.title, t.assignees.join(", "), t.due, t.status, t.category, t.company, t.type, t.week, t.locked ? "TRUE" : "FALSE", t.memo, ...t.files])];
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["\uFEFF" + rows.map(r => r.map(q).join(",")).join("\r\n")], { type: "text/csv" })); a.download = `team-pr-업무-${today()}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+};
+function editRule(id) {
+  const r = S.rules.find(x => x.id === id) || { id: newId("r"), title: "", assignees: [], day: 1, category: "", company: "", type: "", memo: "", active: true };
+  show(dh(id ? "반복 업무 수정" : "반복 업무 추가") + `<form class="db" id="rf"><label class="f"><span>업무명</span><input class="inp" name="title" maxlength="300" value="${esc(r.title)}" required></label><label class="f"><span>마감 요일</span><select class="inp" name="day">${DAYS.map((d, i) => `<option value="${i + 1}"${r.day === i + 1 ? " selected" : ""}>매주 ${d}요일</option>`).join("")}</select></label><div class="lb">담당자</div>${ppl(r.assignees)}${sel3(r)}<label class="f"><span>메모</span><textarea class="inp" name="memo" rows="3">${esc(r.memo)}</textarea></label><label class="ck"><input type="checkbox" name="active"${r.active ? " checked" : ""}><span>매주 자동 등록 사용</span></label></form><div class="df">${id ? `<button class="btn txt" id="rdel">삭제</button>` : ""}<div><button class="btn ghost" data-act="rules">취소</button><button class="btn main" id="rsave">저장</button></div></div>`);
+  const go = async () => {
+    const f = new FormData($("#rf")); if (!f.get("title").trim()) return toast("업무명을 입력해 주세요.", true);
+    $("#rsave").disabled = true;
+    const x = await api("saveRule", { rule: { id: r.id, title: f.get("title"), day: +f.get("day"), assignees: f.getAll("who"), company: f.get("company"), category: f.get("category"), type: f.get("type"), memo: f.get("memo"), active: f.get("active") === "on" } });
+    if (!x.ok) { $("#rsave").disabled = false; return toast(x.message, true); }
+    await reload(); actions.rules(); toast(x.startsNextWeek ? "저장했습니다. 이번 주 요일이 지나 다음 주부터 등록됩니다." : "반복 업무를 저장했습니다.");
+  };
+  $("#rsave").onclick = go; $("#rf").onsubmit = e => { e.preventDefault(); go(); };
+  if (id) $("#rdel").onclick = async () => { if (!await ask("반복 업무를 삭제할까요?", "이미 등록된 업무는 그대로 남습니다.", "삭제", true)) return; const x = await api("removeRule", { id }); if (!x.ok) return toast(x.message, true); await reload(); actions.rules(); };
+}
+
+/* ---------- CSV 가져오기 ---------- */
+function parseCsv(s) {
+  const rows = []; let r = [], c = "", q = false; s = s.replace(/^\uFEFF/, "");
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) { if (ch === '"') { if (s[i + 1] === '"') { c += '"'; i++; } else q = false; } else c += ch; }
+    else if (ch === '"' && !c) q = true;
+    else if (ch === ",") { r.push(c); c = ""; }
+    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && s[i + 1] === "\n") i++; r.push(c); rows.push(r); r = []; c = ""; }
+    else c += ch;
+  }
+  if (c || r.length) { r.push(c); rows.push(r); }
+  return rows.filter(x => x.some(v => v.trim()));
+}
+function parseDate(v) {
+  v = String(v || "").split("→").pop().trim(); if (!v) return "";
+  let m = v.match(/(\d{4})\s*[년.\/-]\s*(\d{1,2})\s*[월.\/-]\s*(\d{1,2})/), y, mo, d;
+  if (m) [, y, mo, d] = m.map(Number);
+  else if ((m = v.match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})/))) { mo = "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(m[1].toLowerCase()) / 3 + 1; d = +m[2]; y = +m[3]; }
+  else if ((m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))) { mo = +m[1]; d = +m[2]; y = +m[3]; }
+  else return null;
+  const s = `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`, t = new Date(s + "T00:00:00Z");
+  return isNaN(t) || iso(t) !== s ? null : s;
+}
+function mapCsv(text) {
+  const rows = parseCsv(text), H = (rows[0] || []).map(h => h.trim().toLowerCase());
+  const find = (...k) => { for (const x of k) { const i = H.indexOf(x); if (i >= 0) return i; } return H.findIndex(h => k.some(x => h.startsWith(x) && !/잠금/.test(h))); };
+  const ix = { title: find("업무명", "task name", "title", "name", "이름", "제목"), who: find("담당자", "assignee"), due: find("마감일", "due", "날짜", "date"), status: find("상태", "status"), category: find("구분", "category"), company: find("계열사", "선택", "company"), type: find("종류", "type"), week: find("주차", "week"), lock: H.indexOf("주차잠금"), memo: find("메모", "memo", "비고", "텍스트") };
+  if (ix.title < 0 || rows.length < 2) return null;
+  const fx = H.map((h, i) => /^(files?|첨부|파일)/.test(h) ? i : -1).filter(i => i >= 0), at = (r, i) => i < 0 ? "" : String(r[i] || "").trim();
+  const ST = { "not started": "시작 전", "시작전": "시작 전", "to-do": "시작 전", "in progress": "진행 중", "진행중": "진행 중", done: "완료", complete: "완료", canceled: "취소", cancelled: "취소" }, out = [], info = { noTitle: 0, badDate: 0, badStatus: 0, noDue: 0, lostFile: 0 };
+  rows.slice(1).forEach(r => {
+    const title = at(r, ix.title); if (!title) { info.noTitle++; return; }
+    let due = parseDate(at(r, ix.due)), memo = at(r, ix.memo); const rawS = at(r, ix.status), rawW = at(r, ix.week);
+    if (due === null) { info.badDate++; memo += `${memo ? "\n" : ""}원본 마감일: ${at(r, ix.due)}`; due = ""; } else if (!due) info.noDue++;
+    const status = STATUS.includes(rawS) ? rawS : ST[rawS.toLowerCase()]; if (!status && rawS) info.badStatus++;
+    const okW = /^\d{4}-W\d{2}$/.test(rawW); if (rawW && !okW && !due) memo += `${memo ? "\n" : ""}원본 주차: ${rawW}`;
+    const cells = fx.map(i => at(r, i)).filter(Boolean), files = cells.flatMap(v => v.match(/https?:\/\/[^\s,]+/g) || []);
+    if (files.length > 4 || cells.some(v => !/https?:\/\//.test(v))) { info.lostFile++; memo += `${memo ? "\n" : ""}원본 첨부: ${cells.join(", ")}`; }
+    out.push({ title, assignees: at(r, ix.who).split(",").map(x => x.trim()).filter(Boolean).map(x => S.config.alias[x] || x), due, status: status || "시작 전", category: at(r, ix.category), company: at(r, ix.company), type: at(r, ix.type), week: okW ? rawW : due ? weekOf(due) : "", locked: /^(true|yes|예|__yes__)$/i.test(at(r, ix.lock)), memo, files: files.slice(0, 4) });
+  });
+  return { out, info, H, ix };
+}
+$("#csvFile").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  const buf = await f.arrayBuffer(); let text;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (x) { text = new TextDecoder("euc-kr").decode(buf); }
+  const m = mapCsv(text);
+  if (!m || !m.out.length) { if ($("#dlg").open) $("#dlg").close(); return toast("업무명 열을 찾지 못했습니다. 노션에서 내보낸 CSV 파일인지 확인해 주세요.", true); }
+  const { out, info, H, ix } = m, cnt = s => out.filter(t => t.status === s).length;
+  const names = { title: "업무명", who: "담당자", due: "마감일", status: "상태", category: "구분", company: "계열사", type: "종류", week: "주차", memo: "메모" }, miss = Object.keys(names).filter(k => ix[k] < 0).map(k => names[k]);
+  const notes = [miss.length && `파일에서 찾지 못한 항목: ${miss.join(", ")}`, info.badDate && `날짜를 읽지 못한 업무 ${info.badDate}건은 마감일 없이 등록하고 원본을 메모에 남깁니다.`, info.badStatus && `모르는 상태 값 ${info.badStatus}건은 '시작 전'으로 등록합니다.`, info.noDue && `마감일이 없는 업무 ${info.noDue}건`, info.noTitle && `업무명이 없는 ${info.noTitle}줄은 제외합니다.`, info.lostFile && `파일 첨부가 있는 업무 ${info.lostFile}건은 파일이 옮겨지지 않아 이름만 메모에 남깁니다.`].filter(Boolean);
+  show(dh("CSV 가져오기") + `<div class="db"><p style="font-size:17px;font-weight:700">업무 ${out.length}건을 등록합니다.</p><p style="margin-bottom:14px">${STATUS.map(s => `${s} ${cnt(s)}`).join(" · ")}</p>${notes.length ? `<div class="msg warn">${notes.map(esc).join("<br>")}</div>` : ""}<div class="lb">미리보기</div>${out.slice(0, 5).map(t => `<div class="li"><div><strong>${esc(t.title)}</strong><small>${esc([t.assignees.join(", "), t.due || "마감일 없음", t.company, t.category, t.status].filter(Boolean).join(" · "))}</small></div></div>`).join("")}</div><div class="df"><div><button class="btn ghost" data-act="closeDlg">취소</button><button class="btn main" id="igo">${out.length}건 등록</button></div></div>`);
+  $("#igo").onclick = async e2 => {
+    const b = e2.target; b.disabled = true; b.textContent = "등록하는 중"; const r = await api("importTasks", { tasks: out });
+    if (!r.ok) { b.disabled = false; b.textContent = "다시 시도"; return toast(r.message, true); }
+    S.tab = "table"; await reload(); closeDlg(); toast(`${r.added}건을 등록했습니다.${r.duplicated ? ` 이미 있는 ${r.duplicated}건은 제외했습니다.` : ""}`);
+  };
+};
+
+/* ---------- 이벤트 ---------- */
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button"); if (!b) return; const d = b.dataset;
+  if (d.act) { e.preventDefault(); actions[d.act](); }
+  else if (d.tab) { S.tab = d.tab; render(); window.scrollTo(0, 0); }
+  else if (d.open) { const t = S.tasks.find(x => x.id === d.open); if (t) editTask(t); }
+  else if (d.scope) { S.scope = d.scope; render(); }
+  else if (d.period) { S.period = d.period; render(); }
+  else if (d.mon) { S.month = +d.mon ? addDays(S.month + "-15", 30 * d.mon).slice(0, 7) : today().slice(0, 7); render(); }
+  else if (d.day) show(dh(`${md(d.day)}(${dow(d.day)}) 마감`) + `<div>${S.tasks.filter(t => t.due === d.day).map(rowHtml).join("")}</div>`);
+  else if (d.rule !== undefined) editRule(d.rule);
+  else if (d.lock) { b.disabled = true; const r = await api("setLock", { week: d.lock, locked: !S.locks[d.lock] }); if (!r.ok) { b.disabled = false; return toast(r.message, true); } S.locks = r.locks; render(); actions.locks(); }
+});
+document.addEventListener("change", e => {
+  const d = e.target.dataset;
+  if (d.st) { if ($("#dlg").open) $("#dlg").close(); setStatus(d.st, e.target.value); }
+  else if (d.f && d.f !== "q") { S.f[d.f] = e.target.value; render(); }
+  else if (d.group !== undefined) { S.group = e.target.value; render(); }
+  else if (d.r) { S.rep[d.r] = e.target.value; fillReport(); }
+});
+document.addEventListener("input", e => { if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
+document.addEventListener("focusout", () => setTimeout(() => { if (S.wait && !(document.activeElement && document.activeElement.matches("#view select"))) render(); }));
+let drag = "";
+document.addEventListener("dragstart", e => { const c = e.target.closest && e.target.closest(".tk"); if (c) { drag = c.dataset.id; e.dataTransfer.setData("text/plain", drag); } });
+document.addEventListener("dragover", e => { const c = e.target.closest(".col"); $$(".col.over").forEach(x => x !== c && x.classList.remove("over")); if (c && drag) { e.preventDefault(); c.classList.add("over"); } });
+document.addEventListener("drop", e => { const c = e.target.closest(".col"); if (c && drag) { e.preventDefault(); setStatus(drag, c.dataset.col); } });
+document.addEventListener("dragend", () => { drag = ""; $$(".col.over").forEach(x => x.classList.remove("over")); });
+window.addEventListener("beforeunload", e => { if (dirty && dirty()) e.preventDefault(); });
+gate();
+})();
