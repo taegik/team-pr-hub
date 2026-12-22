@@ -3,18 +3,22 @@
  *
  * 설치: 구글 시트 > 확장 프로그램 > Apps Script 에 이 파일 전체를 붙여넣고 저장
  *  1) 시트를 새로고침하면 상단에 [팀 협업툴] 메뉴가 생깁니다.
- *  2) [팀 협업툴] > [1. 처음 설정하기] 에서 팀 비밀번호를 정합니다.
+ *  2) [팀 협업툴] > [1. 처음 설정하기] 에서 첫 로그인용 팀 비밀번호를 정합니다.
  *  3) Apps Script 화면에서 [배포] > [새 배포] > 웹 앱
  *     실행: 나 / 액세스: 모든 사용자
  *
+ * 팀원은 이름과 팀 비밀번호로 처음 들어온 뒤 각자 비밀번호를 정합니다.
  * 비밀번호는 암호화된 값으로만 저장되고 시트에는 표시되지 않습니다.
+ *
+ * 메일 알림과 백업은 권한이 더 필요해서 Jobs.gs 로 따로 둡니다.
  */
 
-var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', LEAVE: '휴가', HOLI: '공휴일', MEET: '회의록', CONF: '설정' };
+var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', LEAVE: '휴가', HOLI: '공휴일', MEET: '회의록', TRASH: '휴지통', ALARM: '알림', CONF: '설정' };
 
 var COLS = {
   '업무': ['id', '업무명', '담당자', '마감일', '상태', '구분', '계열사', '종류', '주차', '잠금', '메모',
-           '첨부1', '첨부2', '첨부3', '첨부4', '버전', '등록자', '수정자', '수정일시'],
+           '첨부1', '첨부2', '첨부3', '첨부4', '버전', '등록자', '수정자', '수정일시',
+           '프로젝트', '체크리스트', '고정'],
   '댓글': ['id', '업무id', '작성자', '내용', '작성일시'],
   '이력': ['일시', '작성자', '업무id', '업무명', '내용'],
   '주차잠금': ['주차', '잠금', '작성자', '일시'],
@@ -22,25 +26,75 @@ var COLS = {
   '휴가': ['id', '이름', '종류', '시작일', '종료일', '사유', '버전', '등록자', '수정일시'],
   '공휴일': ['날짜', '이름'],
   '회의록': ['id', '회의명', '계열사', '날짜', '시작', '종료', '장소', '참석자', '기타참석자', '상태', '본문', '첨부1', '첨부2', '첨부3',
-            '버전', '등록자', '수정자', '수정일시'],
+            '버전', '등록자', '수정자', '수정일시', '프로젝트'],
+  '휴지통': ['id', '종류', '제목', '데이터1', '데이터2', '데이터3', '삭제자', '삭제일시'],
+  '알림': ['이름', '메일', '사용', '수정일시'],
   '설정': ['담당자', '노션 표기', '구분', '계열사', '종류', '구글캘린더 주소', '노션 회의록 주소', '계열사 다른 표기']
 };
 
 var KEYS = ['id', 'title', 'assignees', 'due', 'status', 'category', 'company', 'type', 'week', 'locked', 'memo',
-            'file1', 'file2', 'file3', 'file4', 'version', 'createdBy', 'updatedBy', 'updatedAt'];
+            'file1', 'file2', 'file3', 'file4', 'version', 'createdBy', 'updatedBy', 'updatedAt', 'project', 'check', 'pins'];
 var STATUS = ['시작 전', '진행 중', '완료', '취소'];
 var LEAVES = ['연차', '대체휴가', '오전반차', '오후반차', '기타사유'];
 var LABEL = { title: '업무명', assignees: '담당자', due: '마감일', status: '상태', category: '구분',
-              company: '계열사', type: '종류', week: '주차', locked: '잠금', memo: '메모', files: '첨부' };
+              company: '계열사', type: '종류', week: '주차', locked: '잠금', memo: '메모', files: '첨부', project: '프로젝트', check: '체크리스트' };
 var TOKEN_DAYS = 30;
+
+/* 같은 방식으로 저장하는 메뉴들: [키, 시트 열 이름, 형식] */
+var DOCS = {
+  projects: { sheet: '프로젝트', label: '프로젝트', need: ['title'], fields: [['title', '프로젝트명', 200], ['company', '계열사', 40], ['members', '담당자', 'list'],
+    ['start', '시작일', 'date'], ['end', '종료일', 'date'], ['status', '상태', 20], ['memo', '설명', 20000], ['link', '자료 링크', 'url']] },
+  calls: { sheet: 'IR문의', label: 'IR 문의', need: ['title', 'date'], fields: [['date', '통화일', 'date'], ['time', '시각', 5], ['minutes', '통화시간', 10], ['company', '계열사', 40],
+    ['type', '유형', 40], ['caller', '문의자', 100], ['title', '문의 내용', 1000], ['answer', '답변', 5000], ['members', '담당자', 'list'], ['status', '상태', 20]] },
+  events: { sheet: '팀일정', label: '팀 일정', need: ['title', 'start'], fields: [['title', '일정', 200], ['kind', '구분', 20], ['start', '시작일', 'date'], ['end', '종료일', 'date'],
+    ['time', '시각', 5], ['place', '장소', 200], ['members', '참석자', 'list'], ['memo', '메모', 5000]] },
+  links: { sheet: '자료링크', label: '자료 링크', need: ['title', 'link'], fields: [['title', '자료명', 200], ['link', '주소', 'url'], ['group', '묶음', 40], ['memo', '설명', 1000]] },
+  roles: { sheet: 'R&R', label: 'R&R', need: ['title'], fields: [['title', '이름', 60], ['part', '파트', 60], ['memo', '담당 업무', 10000]] },
+  sets: { sheet: '업무세트', label: '업무 세트', need: ['title', 'memo'], fields: [['title', '세트명', 100], ['memo', '업무 목록', 10000]] }
+};
+Object.keys(DOCS).forEach(function (k) {
+  COLS[DOCS[k].sheet] = ['id'].concat(DOCS[k].fields.map(function (f) { return f[1]; }), ['버전', '등록자', '수정자', '수정일시']);
+});
+var SCHEMA = '5';
 
 /* ---------- 시트 메뉴 ---------- */
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('팀 협업툴')
     .addItem('1. 처음 설정하기', 'setupTeamHub')
-    .addItem('비밀번호 바꾸기', 'changeTeamPassword')
+    .addItem('첫 로그인용 팀 비밀번호 바꾸기', 'changeTeamPassword')
+    .addSeparator()
+    .addItem('팀원 비밀번호 초기화', 'resetMemberPassword')
+    .addItem('팀원 접속 차단 / 해제', 'toggleMember')
     .addToUi();
+}
+
+function askMember_(title, text) {
+  var ui = SpreadsheetApp.getUi(), r = ui.prompt(title, text, ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return '';
+  var n = r.getResponseText().trim();
+  if (config_().members.indexOf(n) < 0 && !account_(n)) { ui.alert("'" + n + "' 이름을 찾지 못했습니다. 설정 탭의 담당자 이름과 똑같이 입력해 주세요."); return ''; }
+  return n;
+}
+function resetMemberPassword() {
+  var n = askMember_('팀원 비밀번호 초기화', '초기화할 팀원 이름을 입력하세요.\n그 팀원은 팀 비밀번호로 들어와 새 비밀번호를 정합니다.');
+  if (!n) return;
+  props_().deleteProperty('ACC:' + n);
+  SpreadsheetApp.getUi().alert(n + '님의 비밀번호를 초기화했습니다.');
+}
+function toggleMember() {
+  var n = askMember_('팀원 접속 차단 / 해제', '이름을 입력하면 접속을 차단하고, 이미 차단된 팀원이면 해제합니다.');
+  if (!n) return;
+  var a = account_(n) || {};
+  a.off = !a.off;
+  if (!a.off && !a.h) props_().deleteProperty('ACC:' + n); else props_().setProperty('ACC:' + n, JSON.stringify(a));
+  SpreadsheetApp.getUi().alert(n + (a.off ? '님의 접속을 차단했습니다.' : '님의 접속 차단을 해제했습니다.'));
+}
+/* 배포 전 점검용: Apps Script 편집기에서 실행하면 건수만 기록합니다 */
+function checkTeamHub() {
+  ensureSheets_(true);
+  var t = Date.now(), r = load_({ force: true }, '');
+  console.log(JSON.stringify({ ok: r.ok, tasks: r.tasks.length, meetings: r.meetings.length, leaves: r.leaves.length, members: r.config.members.length, docs: Object.keys(r.docs).length, ms: Date.now() - t }));
 }
 
 function setupTeamHub() {
@@ -50,7 +104,7 @@ function setupTeamHub() {
 
 function changeTeamPassword() {
   var ui = SpreadsheetApp.getUi();
-  var r = ui.prompt('팀 비밀번호', '팀원이 함께 쓸 비밀번호를 8자 이상으로 입력하세요.\n바꾸면 모든 팀원이 다시 로그인해야 합니다.', ui.ButtonSet.OK_CANCEL);
+  var r = ui.prompt('첫 로그인용 팀 비밀번호', '팀원이 처음 들어올 때 쓸 비밀번호를 8자 이상으로 입력하세요.\n바꾸면 모든 팀원이 다시 로그인하지만, 각자 정한 비밀번호는 그대로입니다.', ui.ButtonSet.OK_CANCEL);
   if (r.getSelectedButton() !== ui.Button.OK) return;
   var pw = r.getResponseText().trim();
   if (pw.length < 8) { ui.alert('8자 이상으로 입력해 주세요. 비밀번호가 저장되지 않았습니다.'); return; }
@@ -83,24 +137,47 @@ function sign_(text) {
   return hex_(Utilities.computeHmacSha256Signature(text, props_().getProperty('TOKEN_KEY'), Utilities.Charset.UTF_8));
 }
 
-function login_(pw) {
-  var p = props_();
-  if (!p.getProperty('PW_HASH')) return fail_('setup', '아직 팀 비밀번호가 설정되지 않았습니다. 시트의 [팀 협업툴] 메뉴에서 먼저 설정해 주세요.');
-  var cache = CacheService.getScriptCache();
-  var fails = Number(cache.get('fails') || 0);
-  if (fails >= 10) return fail_('blocked', '비밀번호를 여러 번 틀려 잠시 막혔습니다. 5분 뒤 다시 시도해 주세요.');
-  if (hashPw_(String(pw || ''), p.getProperty('PW_SALT')) !== p.getProperty('PW_HASH')) {
-    cache.put('fails', String(fails + 1), 300);
-    return fail_('password', '비밀번호가 맞지 않습니다.');
-  }
-  var exp = String(Date.now() + TOKEN_DAYS * 86400000);
-  return { ok: true, token: exp + '.' + sign_(exp) };
-}
+function account_(name) { var v = props_().getProperty('ACC:' + name); return v ? JSON.parse(v) : null; }
+function same_(a, b) { return String(a) === String(b); }
 
-function validToken_(token) {
+function login_(q) {
+  var p = props_(), name = String(q.name || '').trim(), pw = String(q.password || '');
+  if (q.name === undefined) return fail_('update', '사이트가 업데이트되었습니다. 새로고침(F5)한 뒤 이름과 비밀번호로 다시 로그인해 주세요.');
+  if (!p.getProperty('PW_HASH')) return fail_('setup', '아직 팀 비밀번호가 설정되지 않았습니다. 시트의 [팀 협업툴] 메뉴에서 먼저 설정해 주세요.');
+  var known = config_().members.indexOf(name) >= 0, cache = CacheService.getScriptCache(), key = 'f:' + (known ? encodeURIComponent(name) : '?');
+  var fails = Number(cache.get(key) || 0);
+  if (fails >= 10) return fail_('blocked', '여러 번 틀려 잠시 막혔습니다. 5분 뒤 다시 시도해 주세요.');
+  var acc = known ? account_(name) : null, first = known && !acc;
+  var ok = known && (acc ? !!acc.h && !acc.off && same_(hashPw_(pw, acc.s), acc.h) : same_(hashPw_(pw, p.getProperty('PW_SALT')), p.getProperty('PW_HASH')));
+  if (!ok) {
+    cache.put(key, String(fails + 1), 300);
+    return fail_('password', '이름 또는 비밀번호가 맞지 않습니다. 처음이면 팀 비밀번호를, 이미 정했으면 내 비밀번호를 입력해 주세요.');
+  }
+  return first ? { ok: true, first: true, name: name, token: token_(name, 'new') } : { ok: true, name: name, token: token_(name, 'full') };
+}
+function setMyPassword_(q, who) {
+  var pw = String(q.next || ''), acc = account_(who.name), p = props_();
+  if (who.mode === 'new' && acc) return fail_('auth', '이미 비밀번호를 정한 이름입니다. 내 비밀번호로 로그인해 주세요.');
+  if (who.mode !== 'new' && !(acc && same_(hashPw_(String(q.current || ''), acc.s), acc.h))) return fail_('password', '지금 비밀번호가 맞지 않습니다.');
+  if (pw.length < 8) return fail_('input', '8자 이상으로 정해 주세요.');
+  if (same_(hashPw_(pw, p.getProperty('PW_SALT')), p.getProperty('PW_HASH'))) return fail_('input', '팀 비밀번호와 다른 비밀번호로 정해 주세요.');
+  var s = Utilities.getUuid() + Utilities.getUuid();
+  p.setProperty('ACC:' + who.name, JSON.stringify({ s: s, h: hashPw_(pw, s), k: Utilities.getUuid() }));
+  return { ok: true, name: who.name, token: token_(who.name, 'full') };
+}
+/* 토큰: 만료시각.이름.종류.서명 - 비밀번호를 바꾸거나 차단하면 바로 무효 */
+function token_(name, mode) {
+  var body = (Date.now() + (mode === 'new' ? 900000 : TOKEN_DAYS * 86400000)) + '.' + encodeURIComponent(name).replace(/\./g, '%2E') + '.' + mode, acc = account_(name);
+  return body + '.' + sign_(body + '|' + (acc ? acc.k : ''));
+}
+function who_(token) {
   var a = String(token || '').split('.');
-  if (a.length !== 2 || !props_().getProperty('TOKEN_KEY')) return false;
-  return Number(a[0]) > Date.now() && sign_(a[0]) === a[1];
+  if (a.length !== 4 || !props_().getProperty('TOKEN_KEY') || !(Number(a[0]) > Date.now())) return null;
+  var name; try { name = decodeURIComponent(a[1]); } catch (e) { return null; }
+  var acc = account_(name);
+  if (acc && acc.off) return null;
+  if (a[2] === 'full' && !acc) return null;
+  return same_(sign_(a.slice(0, 3).join('.') + '|' + (acc ? acc.k : '')), a[3]) ? { name: name, mode: a[2] } : null;
 }
 
 /* ---------- 요청 처리 ---------- */
@@ -121,18 +198,21 @@ var WRITE = {
   save: save_, remove: remove_, setLock: setLock_, addComment: addComment_, removeComment: removeComment_,
   rollover: rollover_, importTasks: importTasks_, saveRule: saveRule_, removeRule: removeRule_,
   saveLeave: saveLeave_, removeLeave: removeLeave_,
-  saveMeeting: saveMeeting_, removeMeeting: removeMeeting_, addTasks: addTasks_
+  saveMeeting: saveMeeting_, removeMeeting: removeMeeting_, addTasks: addTasks_,
+  bulk: bulk_, pin: pin_, saveDoc: saveDoc_, removeDoc: removeDoc_, restore: restore_, saveAlarm: saveAlarm_
 };
 
 function handle_(q) {
-  if (q.action === 'login') return login_(q.password);
-  if (!validToken_(q.token)) return fail_('auth', '다시 로그인해 주세요.');
-  if (q.action === 'load') return load_(q);
+  if (q.action === 'login') return login_(q);
+  var who = who_(q.token);
+  if (q.action === 'setMyPassword' && who) return withLock_(function () { return setMyPassword_(q, who); });
+  if (!who || who.mode !== 'full') return fail_('auth', '다시 로그인해 주세요.');
+  if (q.action === 'load') return load_(q, who.name);
+  if (q.action === 'trash') return { ok: true, trash: trashList_() };
   if (q.action === 'history') return history_(q);
   if (!Object.prototype.hasOwnProperty.call(WRITE, q.action)) return fail_('action', '알 수 없는 요청입니다.');
-  if (!String(q.user || '').trim()) return fail_('user', '이름을 먼저 선택해 주세요.');
   return withLock_(function () {
-    var r = WRITE[q.action](q, clip_(q.user, 40));
+    var r = WRITE[q.action](q, who.name);
     if (r.ok) r.rev = bump_();
     return r;
   });
@@ -162,14 +242,17 @@ function bump_() { var r = rev_() + 1; props_().setProperty('REV', String(r)); r
 
 function sheet_(name) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name); }
 
-function ensureSheets_() {
+/* 시트와 열을 한 번만 맞추고, 이후 요청에서는 건너뜀 */
+function ensureSheets_(force) {
+  if (!force && props_().getProperty('SCHEMA') === SCHEMA) return;
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   Object.keys(COLS).forEach(function (name) {
-    if (ss.getSheetByName(name)) return;
-    var s = ss.insertSheet(name);
-    s.appendRow(COLS[name]);
-    s.setFrozenRows(1);
+    var s = ss.getSheetByName(name), cols = COLS[name];
+    if (!s) { s = ss.insertSheet(name); s.appendRow(cols); s.setFrozenRows(1); return; }
+    var n = s.getLastColumn();
+    if (n < cols.length) s.getRange(1, n + 1, 1, cols.length - n).setValues([cols.slice(n)]);
   });
+  props_().setProperty('SCHEMA', SCHEMA);
 }
 
 function text_(v) {
@@ -189,6 +272,7 @@ function rows_(name) {
 }
 function append_(name, rows) {
   if (!rows.length) return;
+  if (!sheet_(name)) ensureSheets_(true);
   var s = sheet_(name), start = s.getLastRow() + 1;
   var need = start + rows.length - 1 - s.getMaxRows();
   if (need > 0) s.insertRowsAfter(s.getMaxRows(), need);
@@ -212,12 +296,25 @@ function toTask_(r) {
   t.locked = bool_(r[9]);
   t.version = Number(r[15] || 1);
   t.files = [t.file1, t.file2, t.file3, t.file4];
+  t.check = checks_(t.check);
+  t.pins = split_(r[21]);
   ['file1', 'file2', 'file3', 'file4'].forEach(function (k) { delete t[k]; });
   return t;
 }
 function fromTask_(t) {
   return [t.id, t.title, t.assignees.join(', '), t.due, t.status, t.category, t.company, t.type, t.week, t.locked, t.memo,
-          t.files[0], t.files[1], t.files[2], t.files[3], t.version, t.createdBy, t.updatedBy, t.updatedAt];
+          t.files[0], t.files[1], t.files[2], t.files[3], t.version, t.createdBy, t.updatedBy, t.updatedAt,
+          t.project || '', t.check && t.check.length ? JSON.stringify(t.check) : '', (t.pins || []).join(', ')];
+}
+function checks_(v) {
+  if (typeof v === 'string') { try { v = JSON.parse(v || '[]'); } catch (e) { v = []; } }
+  return (Array.isArray(v) ? v : []).slice(0, 50).map(function (x) { return { t: clip_(x && x.t, 200), d: !!(x && x.d) }; }).filter(function (x) { return x.t; });
+}
+/* 바뀐 업무가 있는 구간만 한 번에 저장 */
+function writeTasks_(all, idx) {
+  if (!idx.length) return;
+  var a = Math.min.apply(null, idx), b = Math.max.apply(null, idx);
+  sheet_(SH.TASK).getRange(a + 2, 1, b - a + 1, COLS[SH.TASK].length).setValues(all.slice(a, b + 1).map(function (t) { return fromTask_(t).map(cell_); }));
 }
 function tasks_() { return rows_(SH.TASK).filter(function (r) { return text_(r[0]); }).map(toTask_); }
 
@@ -232,7 +329,8 @@ function clean_(t) {
     status: STATUS.indexOf(t.status) >= 0 ? t.status : '시작 전',
     category: clip_(t.category, 40), company: clip_(t.company, 40), type: clip_(t.type, 40),
     week: /^\d{4}-W\d{2}$/.test(t.week || '') ? t.week : (due ? week_(due) : ''),
-    locked: t.locked === true, memo: clip_(t.memo, 20000), files: files
+    locked: t.locked === true, memo: clip_(t.memo, 20000), files: files,
+    project: clip_(t.project, 80), check: checks_(t.check), pins: []
   };
 }
 
@@ -260,7 +358,7 @@ function log_(list) { append_(SH.LOG, list.map(function (x) { return [now_(), x.
 
 /* ---------- 불러오기 ---------- */
 
-function load_(q) {
+function load_(q, user) {
   ensureSheets_();
   addRecurring_();
   var rev = rev_();
@@ -270,7 +368,7 @@ function load_(q) {
   var mrev = Number(props_().getProperty('MREV') || 0), sameMeet = q.mrev !== undefined && Number(q.mrev) === mrev;
   return {
     mrev: mrev, meetings: sameMeet ? undefined : meetings_(),
-    ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(), leaves: leaves_(), holidays: holidays_(),
+    ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(), leaves: leaves_(), holidays: holidays_(), docs: docs_(), me: alarm_(user),
     comments: rows_(SH.COMMENT).filter(function (r) { return text_(r[0]); }).map(toComment_),
     recent: log.slice(-15).reverse().map(toLog_)
   };
@@ -303,7 +401,7 @@ function diff_(a, b) {
   var out = [];
   Object.keys(LABEL).forEach(function (k) {
     var x = a[k], y = b[k];
-    if (k === 'files' || k === 'memo') { if (String(x) !== String(y)) out.push(LABEL[k] + ' 수정'); return; }
+    if (k === 'files' || k === 'memo' || k === 'check' || k === 'project') { if (JSON.stringify(x) !== JSON.stringify(y)) out.push(LABEL[k] + ' 수정'); return; }
     if (k === 'locked') { if (x !== y) out.push(y ? '업무 잠금' : '업무 잠금 해제'); return; }
     x = Array.isArray(x) ? x.join(', ') : x; y = Array.isArray(y) ? y.join(', ') : y;
     if (x !== y) out.push(LABEL[k] + ': ' + (x || '없음') + ' → ' + (y || '없음'));
@@ -335,6 +433,7 @@ function save_(q, user) {
   if (msg) return fail_('locked', msg);
   var d = diff_(old, n);
   if (!d) return { ok: true, task: old };
+  n.pins = old.pins;
   n.id = id; n.version = old.version + 1; n.createdBy = old.createdBy; n.updatedBy = user; n.updatedAt = now_();
   rewrite_(SH.TASK, i, fromTask_(n));
   log_([{ user: user, id: id, title: n.title, text: d }]);
@@ -346,9 +445,9 @@ function remove_(q, user) {
   if (i < 0) return { ok: true, id: q.id };
   var old = toTask_(rows_(SH.TASK)[i]), msg = blocked_(old, null, locks_());
   if (msg) return fail_('locked', msg);
+  trash_('업무', old, old.title, user);
   sheet_(SH.TASK).deleteRow(i + 2);
-  /* 되살릴 수 있도록 삭제 내용은 이력에 남김 */
-  log_([{ user: user, id: old.id, title: old.title, text: '업무 삭제 (' + [old.week, old.status, old.assignees.join(', '), old.company].filter(String).join(' / ') + ')' + (old.memo ? '\n메모: ' + old.memo : '') }]);
+  log_([{ user: user, id: old.id, title: old.title, text: '업무 삭제 (휴지통)' }]);
   return { ok: true, id: old.id };
 }
 
@@ -364,20 +463,21 @@ function rollover_(q, user) {
   if (!/^\d{4}-W\d{2}$/.test(q.week || '')) return fail_('input', '주차가 올바르지 않습니다.');
   var locks = locks_();
   if (locks[q.week]) return fail_('locked', q.week + ' 주차가 잠겨 있습니다.');
-  var ids = {}, logs = [], moved = 0, skipped = 0;
+  var ids = {}, logs = [], moved = 0, skipped = 0, idx = [];
   (q.ids || []).forEach(function (id) { ids[id] = 1; });
-  rows_(SH.TASK).forEach(function (r, i) {
-    if (!ids[text_(r[0])]) return;
-    var t = toTask_(r);
+  var all = rows_(SH.TASK).map(toTask_);
+  all.forEach(function (t, i) {
+    if (!ids[t.id]) return;
     if (t.locked || locks[t.week] || t.status === '완료' || t.status === '취소') { skipped++; return; }
     var from = t.week;
     t.week = q.week;
     if (q.moveDue && t.due) { t.due = dayOf_(q.week, utc_(t.due).getUTCDay() || 7); }
     t.version++; t.updatedBy = user; t.updatedAt = now_();
-    rewrite_(SH.TASK, i, fromTask_(t));
+    idx.push(i);
     logs.push({ user: user, id: t.id, title: t.title, text: '주차 이월: ' + (from || '미지정') + ' → ' + q.week });
     moved++;
   });
+  writeTasks_(all, idx);
   log_(logs);
   return { ok: true, moved: moved, skipped: skipped };
 }
@@ -464,7 +564,7 @@ function makeRecurring_() {
     var id = 'rec-' + r.id + '-' + w;
     if (findRow_(SH.TASK, id) < 0) {
       add.push(fromTask_({ id: id, title: r.title, assignees: r.assignees, due: dayOf_(w, r.day), status: '시작 전', category: r.category,
-        company: r.company, type: r.type, week: w, locked: false, memo: r.memo, files: ['', '', '', ''], version: 1,
+        company: r.company, type: r.type, week: w, locked: false, memo: r.memo, files: ['', '', '', ''], version: 1, project: '', check: [], pins: [],
         createdBy: '반복 업무', updatedBy: '반복 업무', updatedAt: now_() }));
       logs.push({ user: '반복 업무', id: id, title: r.title, text: w + ' 자동 등록' });
     }
@@ -533,7 +633,7 @@ var BODY_MAX = 45000;
 function toMeeting_(r) {
   return { id: text_(r[0]), title: text_(r[1]), company: text_(r[2]), date: text_(r[3]), start: time_(r[4]), end: time_(r[5]), place: text_(r[6]),
            members: split_(r[7]), guests: text_(r[8]), status: text_(r[9]), body: text_(r[10]), files: [text_(r[11]), text_(r[12]), text_(r[13])],
-           version: Number(r[14] || 1), createdBy: text_(r[15]), updatedBy: text_(r[16]), updatedAt: text_(r[17]) };
+           version: Number(r[14] || 1), createdBy: text_(r[15]), updatedBy: text_(r[16]), updatedAt: text_(r[17]), project: text_(r[18]) };
 }
 function time_(v) { return v instanceof Date ? Utilities.formatDate(v, 'Asia/Seoul', 'HH:mm') : text_(v); }
 function meetings_() { return rows_(SH.MEET).filter(function (r) { return text_(r[0]); }).map(toMeeting_); }
@@ -547,18 +647,18 @@ function saveMeeting_(q, user) {
   while (files.length < 3) files.push('');
   var n = { id: id, title: clip_(x.title, 300), company: clip_(x.company, 40), date: String(x.date || ''), start: hm(x.start), end: hm(x.end), place: clip_(x.place, 200),
             members: (x.members || []).map(function (a) { return clip_(String(a).replace(/,/g, ' '), 40); }).filter(String).slice(0, 30), guests: clip_(x.guests, 1000),
-            status: ['시작 전', '진행 중', '완료'].indexOf(x.status) >= 0 ? x.status : '진행 중', body: body, files: files };
+            status: ['시작 전', '진행 중', '완료'].indexOf(x.status) >= 0 ? x.status : '진행 중', body: body, files: files, project: clip_(x.project, 80) };
   if (!id || !n.title) return fail_('input', '회의명을 입력해 주세요.');
   if (!validDate_(n.date)) return fail_('input', '회의 날짜를 입력해 주세요.');
   var i = findRow_(SH.MEET, id), old = i < 0 ? null : toMeeting_(rows_(SH.MEET)[i]), v = Number(x.version || 0);
   if (!old && v > 0) return fail_('gone', '다른 팀원이 이미 삭제한 회의록입니다. 필요하면 내용을 복사해 새로 등록해 주세요.');
-  var L = { title: '회의명', company: '계열사', date: '날짜', start: '시작 시간', end: '종료 시간', place: '장소', members: '참석자', guests: '기타참석자', status: '상태', body: '본문', files: '첨부' };
+  var L = { title: '회의명', company: '계열사', date: '날짜', start: '시작 시간', end: '종료 시간', place: '장소', members: '참석자', guests: '기타참석자', status: '상태', body: '본문', files: '첨부', project: '프로젝트' };
   var changed = old ? Object.keys(L).filter(function (k) { return String(old[k]) !== String(n[k]); }) : [];
   if (old && !changed.length) return { ok: true, meeting: old };
   if (old && v !== old.version) { var c = fail_('conflict', (old.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다.'); c.meeting = old; return c; }
   n.version = old ? old.version + 1 : 1; n.createdBy = old ? old.createdBy : user; n.updatedBy = user; n.updatedAt = now_();
   var row = [n.id, n.title, n.company, n.date, n.start, n.end, n.place, n.members.join(', '), n.guests, n.status, n.body, files[0], files[1], files[2],
-             n.version, n.createdBy, n.updatedBy, n.updatedAt];
+             n.version, n.createdBy, n.updatedBy, n.updatedAt, n.project];
   if (old) rewrite_(SH.MEET, i, row); else append_(SH.MEET, [row]);
   bumpMeet_();
   log_([{ user: user, id: id, title: n.title, text: old ? '회의록 수정: ' + changed.map(function (k) { return L[k]; }).join(', ') : '회의록 등록' }]);
@@ -569,9 +669,10 @@ function removeMeeting_(q, user) {
   if (i < 0) return { ok: true, id: q.id };
   var o = toMeeting_(rows_(SH.MEET)[i]);
   if (Number(q.version || 0) !== o.version) return fail_('conflict', (o.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다. 내용을 다시 확인해 주세요.');
+  trash_('회의록', o, o.title, user);
   sheet_(SH.MEET).deleteRow(i + 2);
   bumpMeet_();
-  log_([{ user: user, id: o.id, title: o.title, text: '회의록 삭제 (' + o.date + ')' }]);
+  log_([{ user: user, id: o.id, title: o.title, text: '회의록 삭제 (휴지통)' }]);
   return { ok: true, id: o.id };
 }
 /* 회의록의 할 일을 업무로 한 번에 등록. 같은 id 는 다시 등록하지 않음 */
@@ -590,4 +691,150 @@ function addTasks_(q, user) {
   append_(SH.TASK, add);
   log_(logs);
   return { ok: true, added: add.length, skipped: skipped, blocked: blocked.length };
+}
+
+/* ---------- 여러 건 한꺼번에 바꾸기 ---------- */
+
+function bulk_(q, user) {
+  var set = q.set || {}, ids = {}, locks = locks_(), all = rows_(SH.TASK).map(toTask_), idx = [], logs = [], locked = 0, at = now_();
+  (q.ids || []).slice(0, 500).forEach(function (id) { ids[id] = 1; });
+  if (set.status !== undefined && STATUS.indexOf(set.status) < 0) return fail_('input', '상태가 올바르지 않습니다.');
+  if (set.due && !validDate_(set.due)) return fail_('input', '마감일이 올바르지 않습니다.');
+  var gone = [];
+  all.forEach(function (t, i) {
+    if (!ids[t.id]) return;
+    if (t.locked || locks[t.week] || (set.due && locks[week_(set.due)])) { locked++; return; }
+    if (set.remove === true) { gone.push(i); return; }
+    var old = JSON.parse(JSON.stringify(t));
+    if (set.status !== undefined) t.status = set.status;
+    if (Array.isArray(set.assignees)) t.assignees = clean_({ assignees: set.assignees }).assignees;
+    if (set.due) { t.due = set.due; t.week = week_(set.due); }
+    if (set.project !== undefined) t.project = clip_(set.project, 80);
+    var d = diff_(old, t);
+    if (!d) return;
+    t.version++; t.updatedBy = user; t.updatedAt = at;
+    idx.push(i);
+    logs.push({ user: user, id: t.id, title: t.title, text: d });
+  });
+  writeTasks_(all, idx);
+  if (gone.length > 100) return fail_('input', '삭제는 한 번에 100건까지 할 수 있습니다.');
+  gone.reverse().forEach(function (i) {
+    trash_('업무', all[i], all[i].title, user);
+    sheet_(SH.TASK).deleteRow(i + 2);
+    logs.push({ user: user, id: all[i].id, title: all[i].title, text: '업무 삭제 (휴지통)' });
+  });
+  log_(logs);
+  return { ok: true, changed: idx.length + gone.length, locked: locked };
+}
+
+/* 별표는 사람마다 따로. 업무 버전은 올리지 않음 */
+function pin_(q, user) {
+  var i = findRow_(SH.TASK, q.id);
+  if (i < 0) return fail_('gone', '다른 팀원이 이미 삭제한 업무입니다.');
+  var t = toTask_(rows_(SH.TASK)[i]);
+  t.pins = t.pins.filter(function (n) { return n !== user; });
+  if (q.on === true) t.pins.push(user);
+  rewrite_(SH.TASK, i, fromTask_(t));
+  return { ok: true, pins: t.pins };
+}
+
+/* ---------- 프로젝트·IR 문의·팀 일정·자료·R&R·업무 세트 ---------- */
+
+function toDoc_(col, r) {
+  var f = DOCS[col].fields, o = { id: text_(r[0]) }, n = f.length + 1;
+  f.forEach(function (x, i) { o[x[0]] = x[2] === 'list' ? split_(r[i + 1]) : x[0] === 'time' ? time_(r[i + 1]) : text_(r[i + 1]); });
+  o.version = Number(r[n] || 1); o.createdBy = text_(r[n + 1]); o.updatedBy = text_(r[n + 2]); o.updatedAt = text_(r[n + 3]);
+  return o;
+}
+function fromDoc_(col, o) {
+  return [o.id].concat(DOCS[col].fields.map(function (x) { return x[2] === 'list' ? (o[x[0]] || []).join(', ') : o[x[0]]; }), [o.version, o.createdBy, o.updatedBy, o.updatedAt]);
+}
+function docs_() {
+  var out = {};
+  Object.keys(DOCS).forEach(function (c) { out[c] = rows_(DOCS[c].sheet).filter(function (r) { return text_(r[0]); }).map(function (r) { return toDoc_(c, r); }); });
+  return out;
+}
+function docCol_(c) { return Object.prototype.hasOwnProperty.call(DOCS, c) ? DOCS[c] : null; }
+function saveDoc_(q, user) {
+  var D = docCol_(q.col), x = q.item || {}, n = { id: clip_(x.id, 80) }, bad = '';
+  if (!D || !n.id) return fail_('input', '저장할 항목이 올바르지 않습니다.');
+  D.fields.forEach(function (f) {
+    var v = x[f[0]];
+    if (f[2] === 'list') n[f[0]] = clean_({ assignees: Array.isArray(v) ? v : [] }).assignees;
+    else if (f[2] === 'date') { n[f[0]] = v && validDate_(String(v)) ? String(v) : ''; if (v && !n[f[0]]) bad = f[1] + ' 날짜가 올바르지 않습니다.'; }
+    else if (f[2] === 'url') { n[f[0]] = /^https?:\/\//i.test(String(v || '').trim()) ? clip_(v, 2000) : ''; if (v && !n[f[0]]) bad = '주소는 https:// 로 시작해야 합니다.'; }
+    else { if (String(v || '').length > f[2]) bad = f[1] + '은(는) ' + f[2] + '자까지 쓸 수 있습니다.'; n[f[0]] = clip_(v, f[2]); }
+  });
+  D.need.forEach(function (k) { if (!n[k]) bad = D.fields.filter(function (f) { return f[0] === k; })[0][1] + '을(를) 입력해 주세요.'; });
+  if (!bad && n.start && n.end && n.end < n.start) bad = '종료일이 시작일보다 빠릅니다.';
+  if (bad) return fail_('input', bad);
+  var i = findRow_(D.sheet, n.id), old = i < 0 ? null : toDoc_(q.col, rows_(D.sheet)[i]), v = Number(x.version || 0);
+  if (!old && v > 0) return fail_('gone', '다른 팀원이 이미 삭제한 항목입니다.');
+  var same = old && D.fields.every(function (f) { return String(old[f[0]]) === String(n[f[0]]); });
+  if (same) return { ok: true, item: old };
+  if (old && v !== old.version) { var c = fail_('conflict', (old.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다.'); c.item = old; return c; }
+  n.version = old ? old.version + 1 : 1; n.createdBy = old ? old.createdBy : user; n.updatedBy = user; n.updatedAt = now_();
+  if (old) rewrite_(D.sheet, i, fromDoc_(q.col, n)); else append_(D.sheet, [fromDoc_(q.col, n)]);
+  log_([{ user: user, id: n.id, title: n.title.slice(0, 100), text: D.label + (old ? ' 수정' : ' 등록') }]);
+  return { ok: true, item: n };
+}
+function removeDoc_(q, user) {
+  var D = docCol_(q.col);
+  if (!D) return fail_('input', '항목이 올바르지 않습니다.');
+  var i = findRow_(D.sheet, q.id);
+  if (i < 0) return { ok: true };
+  var o = toDoc_(q.col, rows_(D.sheet)[i]);
+  if (Number(q.version || 0) !== o.version) return fail_('conflict', (o.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다. 내용을 다시 확인해 주세요.');
+  trash_(D.label, o, o.title, user);
+  sheet_(D.sheet).deleteRow(i + 2);
+  log_([{ user: user, id: o.id, title: o.title.slice(0, 100), text: D.label + ' 삭제 (휴지통)' }]);
+  return { ok: true };
+}
+
+/* ---------- 휴지통 (30일 보관) ---------- */
+
+function trash_(kind, obj, title, user) {
+  var j = JSON.stringify(obj), n = 45000;
+  if (j.length > n * 3) throw new Error('내용이 너무 길어 휴지통에 보관할 수 없습니다.');
+  append_(SH.TRASH, [[obj.id, kind, String(title).slice(0, 300), j.slice(0, n), j.slice(n, n * 2), j.slice(n * 2), user, now_()]]);
+  var limit = Utilities.formatDate(new Date(Date.now() - 30 * 86400000), 'Asia/Seoul', 'yyyy-MM-dd'), r = rows_(SH.TRASH), gone = {};
+  for (var i = r.length - 1; i >= 0; i--) if (text_(r[i][7]).slice(0, 10) < limit) { if (r[i][1] === '업무') gone[text_(r[i][0])] = 1; sheet_(SH.TRASH).deleteRow(i + 2); }
+  if (Object.keys(gone).length) { var c = rows_(SH.COMMENT); for (var k = c.length - 1; k >= 0; k--) if (gone[text_(c[k][1])]) sheet_(SH.COMMENT).deleteRow(k + 2); }
+}
+function trashList_() {
+  return rows_(SH.TRASH).filter(function (r) { return text_(r[0]); }).map(function (r) { return { id: text_(r[0]), kind: text_(r[1]), title: text_(r[2]), user: text_(r[6]), at: text_(r[7]) }; }).reverse();
+}
+function restore_(q, user) {
+  var r = rows_(SH.TRASH), i = -1;
+  for (var k = r.length - 1; k >= 0; k--) if (text_(r[k][0]) === String(q.id) && text_(r[k][1]) === String(q.kind)) { i = k; break; }
+  if (i < 0) return fail_('gone', '이미 복구했거나 보관 기간이 지났습니다.');
+  var o = JSON.parse(text_(r[i][3]) + text_(r[i][4]) + text_(r[i][5])), col = Object.keys(DOCS).filter(function (c) { return DOCS[c].label === q.kind; })[0];
+  var sheet = q.kind === '업무' ? SH.TASK : q.kind === '회의록' ? SH.MEET : col ? DOCS[col].sheet : '';
+  if (!sheet) return fail_('input', '복구할 수 없는 항목입니다.');
+  if (findRow_(sheet, o.id) >= 0) return fail_('input', '같은 항목이 이미 있습니다.');
+  if (sheet === SH.TASK && locks_()[o.week]) return fail_('locked', o.week + ' 주차가 잠겨 있습니다. 잠금을 해제한 뒤 복구해 주세요.');
+  o.version = Number(o.version || 1) + 1; o.updatedBy = user; o.updatedAt = now_();
+  append_(sheet, [sheet === SH.TASK ? fromTask_(o) : sheet === SH.MEET ? fromMeeting_(o) : fromDoc_(col, o)]);
+  sheet_(SH.TRASH).deleteRow(i + 2);
+  if (sheet === SH.MEET) bumpMeet_();
+  log_([{ user: user, id: o.id, title: String(o.title).slice(0, 100), text: q.kind + ' 복구' }]);
+  return { ok: true };
+}
+function fromMeeting_(n) {
+  return [n.id, n.title, n.company, n.date, n.start, n.end, n.place, n.members.join(', '), n.guests, n.status, n.body, n.files[0], n.files[1], n.files[2],
+          n.version, n.createdBy, n.updatedBy, n.updatedAt, n.project || ''];
+}
+
+/* ---------- 아침 알림 메일 신청 (본인 것만 읽고 씀, 발송은 Jobs.gs) ---------- */
+
+function alarm_(user) {
+  var r = rows_(SH.ALARM).filter(function (x) { return text_(x[0]) === user; })[0];
+  return { email: r ? text_(r[1]) : '', on: r ? bool_(r[2]) : false };
+}
+function saveAlarm_(q, user) {
+  var m = clip_(q.email, 200), on = q.on === true;
+  if ((on || m) && !/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(m)) return fail_('input', '메일 주소를 확인해 주세요.');
+  var i = findRow_(SH.ALARM, user), row = [user, m, on, now_()];
+  if (i < 0) append_(SH.ALARM, [row]); else rewrite_(SH.ALARM, i, row);
+  return { ok: true, me: { email: m, on: on } };
 }

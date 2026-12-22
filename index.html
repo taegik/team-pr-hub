@@ -9,7 +9,7 @@
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <div id="gate"></div>
@@ -17,9 +17,9 @@
   <div id="demoBar" class="demo-bar" hidden>체험 모드입니다. 입력한 내용은 저장되지 않고 새로고침하면 사라집니다. <button data-act="leaveDemo">나가기</button></div>
   <header class="top">
     <div class="wrap top-row">
-      <div class="brand"><img src="icons/symbol.png" alt=""><div><strong>Team PR</strong><span id="sync" class="sync" role="status"></span></div></div>
+      <div class="brand"><img src="icons/symbol.png" alt=""><div><strong>Team PR</strong><button id="sync" class="sync" data-act="refresh" title="지금 새로고침"></button></div></div>
       <div class="top-act">
-        <button class="btn ghost" data-act="refresh">새로고침</button>
+        <button class="btn ghost" data-act="search">검색</button>
         <button class="btn ghost" data-act="openAdmin">관리</button>
         <button class="btn main" data-act="newTask">새 업무</button>
       </div>
@@ -27,9 +27,11 @@
     <nav class="wrap tabs" id="tabs" aria-label="화면"></nav>
   </header>
   <main class="wrap">
+    <div id="quick" class="quick" hidden><form id="qf"><input class="inp" id="qi" maxlength="300" placeholder="한 줄로 업무 등록" aria-label="한 줄로 업무 등록" aria-describedby="qh" autocomplete="off"><button class="btn ghost" id="qb">등록</button></form><p id="qh">예: 12/29 홍길동 보도자료 초안 검토</p></div>
     <div id="filters" class="filters" hidden></div>
     <div id="view"></div>
   </main>
+  <div id="bulk" class="bulk" hidden></div>
 </div>
 <dialog id="dlg"></dialog>
 <dialog id="ask"></dialog>
@@ -37,7 +39,7 @@
 <input type="file" id="csvFile" accept=".csv,text/csv" hidden>
 <script src="config.js?v=2"></script>
 <script src="holidays.js?v=1"></script>
-<script src="demo.js?v=3"></script>
-<script src="app.js?v=6"></script>
+<script src="demo.js?v=4"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>
