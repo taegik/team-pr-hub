@@ -16,7 +16,7 @@ window.HubDemo = (function () {
     return {
       SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {} },
       PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...props }), getProperty: k => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, setProperties: o => Object.assign(props, o), deleteProperty: k => { delete props[k]; } }) },
-      CacheService: { getScriptCache: () => ({ get: k => cache[k] ?? null, put: (k, v) => { cache[k] = v; } }) },
+      CacheService: { getScriptCache: () => ({ getAll: () => ({}), putAll() {}, get: k => cache[k] ?? null, put: (k, v) => { cache[k] = v; } }) },
       LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
       ContentService: { createTextOutput: t => ({ t, setMimeType() { return this; } }), MimeType: { JSON: 1 } },
       Utilities: { formatDate: (d, z, f) => kst(d, f), getUuid: () => Math.random().toString(36).slice(2) + Date.now().toString(36), computeHmacSha256Signature: mac, Charset: { UTF_8: 1 } }

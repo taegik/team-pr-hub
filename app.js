@@ -69,11 +69,11 @@ function sync(text, err) { const e = $("#sync"); e.textContent = text; e.classLi
 let loading = null, polls = 0;
 const stamp = () => { const n = S.pend.size; sync(n ? `저장하는 중 ${n}건` : `${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준 ↻`); };
 /* full 이면 전체를, 아니면 지난번 이후 바뀐 것만 받음 */
-function load(full) {
+function load(full, hard) {
   if (loading) return loading;
   loading = (async () => {
     if (full && !S.pend.size) sync("불러오는 중");
-    const all = full || !S.g, r = await api("load", all ? { force: true } : { rev: S.rev, g: S.g, since: S.since });
+    const all = full || !S.g, r = await api("load", all ? { force: true, hard: !!hard } : { rev: S.rev, g: S.g, since: S.since });
     if (!r.ok) { sync("연결 안 됨 · 이전 내용 표시 중", true); if (full) toast(r.message, true); return false; }
     /* 기다리는 사이 내 저장이 먼저 반영됐으면 오래된 응답은 버림 */
     if (r.same || (S.g && r.rev < S.rev)) { stamp(); return true; }
@@ -114,7 +114,7 @@ function failed(name, r, retry) {
 }
 function failBar() { const b = $("#fails"); b.hidden = !S.fails.length; b.innerHTML = S.fails.map((f, i) => `<div><span>저장하지 못함: ${esc(f.name)}</span><button class="btn ghost sm" data-fail="${i}">다시 열기</button></div>`).join(""); }
 async function reload() { if (loading) await loading; return load(false); }
-setInterval(() => { if (!document.hidden && !$("#app").hidden) load(++polls % 10 === 0); }, 30000);
+setInterval(() => { if (!document.hidden && !$("#app").hidden) { const h = ++polls % 20 === 0; load(h, h); }; }, 30000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").hidden) load(); });
 
 function toast(text, bad) {
@@ -473,7 +473,7 @@ async function setStatus(id, status) {
 
 /* ---------- 관리 ---------- */
 const actions = {
-  refresh: () => load(true), newMeet: () => editMeet(), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
+  refresh: () => load(true, true), newMeet: () => editMeet(), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
   retry: () => enter(),
   async demo() { try { S.demo = await window.HubDemo.start(); S.user = "팀원 A"; S.tab = "today"; enter(); } catch (e) { S.demo = null; toast(e.message, true); } },
   leaveDemo: () => location.reload(),

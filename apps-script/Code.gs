@@ -93,8 +93,11 @@ function toggleMember() {
 /* 배포 전 점검용: Apps Script 편집기에서 실행하면 건수만 기록합니다 */
 function checkTeamHub() {
   ensureSheets_(true);
-  var t = Date.now(), r = load_({ force: true }, '');
-  console.log(JSON.stringify({ ok: r.ok, tasks: r.tasks.length, meetings: r.meetings.length, leaves: r.leaves.length, members: r.config.members.length, docs: Object.keys(r.docs).length, ms: Date.now() - t }));
+  var t = Date.now(), r = load_({ force: true, hard: true }, ''), first = Date.now() - t;
+  fresh_();
+  t = Date.now();
+  var again = load_({ force: true }, ''), same = ['tasks', 'meetings', 'docs', 'leaves', 'locks', 'rules', 'comments', 'config', 'holidays'].every(function (k) { return JSON.stringify(r[k]) === JSON.stringify(again[k]); });
+  console.log(JSON.stringify({ ok: r.ok, sameAfterCache: same, tasks: r.tasks.length, meetings: r.meetings.length, leaves: r.leaves.length, members: r.config.members.length, docs: Object.keys(r.docs).length, sheetMs: first, cacheMs: Date.now() - t }));
 }
 
 function setupTeamHub() {
@@ -115,8 +118,8 @@ function changeTeamPassword() {
 /* ---------- 인증 ---------- */
 
 /* 한 요청 안에서 같은 값을 여러 번 읽지 않도록 보관. 잠금을 얻으면 비우고 새로 읽음 */
-var MEMO = { props: null, rows: {} };
-function fresh_() { MEMO = { props: null, rows: {} }; }
+var MEMO = { props: null, rows: {}, stash: null };
+function fresh_() { MEMO = { props: null, rows: {}, stash: null }; }
 function props_() {
   var sp = PropertiesService.getScriptProperties();
   if (!MEMO.props) MEMO.props = sp.getProperties();
@@ -157,7 +160,7 @@ function login_(q) {
   var p = props_(), name = String(q.name || '').trim(), pw = String(q.password || '');
   if (q.name === undefined) return fail_('update', '사이트가 업데이트되었습니다. 새로고침(F5)한 뒤 이름과 비밀번호로 다시 로그인해 주세요.');
   if (!p.getProperty('PW_HASH')) return fail_('setup', '아직 팀 비밀번호가 설정되지 않았습니다. 시트의 [팀 협업툴] 메뉴에서 먼저 설정해 주세요.');
-  var known = config_().members.indexOf(name) >= 0, cache = CacheService.getScriptCache(), key = 'f:' + (known ? encodeURIComponent(name) : '?');
+  var known = conf_().members.indexOf(name) >= 0 || conf_(true).members.indexOf(name) >= 0, cache = CacheService.getScriptCache(), key = 'f:' + (known ? encodeURIComponent(name) : '?');
   var fails = Number(cache.get(key) || 0);
   if (fails >= 10) return fail_('blocked', '여러 번 틀려 잠시 막혔습니다. 5분 뒤 다시 시도해 주세요.');
   var acc = known ? account_(name) : null, first = known && !acc;
@@ -220,9 +223,9 @@ var TOUCH = {
   save: ['tasks'], remove: ['tasks'], bulk: ['tasks'], rollover: ['tasks'], importTasks: ['tasks'], addTasks: ['tasks'], pin: ['tasks'],
   setLock: ['locks'], addComment: ['comments'], removeComment: ['comments'], saveRule: ['rules', 'tasks'], removeRule: ['rules'],
   saveLeave: ['leaves'], removeLeave: ['leaves'], saveMeeting: ['meetings'], removeMeeting: ['meetings'], saveDoc: ['docs'], removeDoc: ['docs'],
-  restore: ['tasks', 'meetings', 'docs', 'comments'], saveAlarm: []
+  restore: ['tasks', 'meetings', 'docs', 'comments'], saveAlarm: ['alarms']
 };
-var GROUPS = ['tasks', 'locks', 'comments', 'rules', 'leaves', 'meetings', 'docs'];
+var GROUPS = ['tasks', 'locks', 'comments', 'rules', 'leaves', 'meetings', 'docs', 'alarms'];
 
 function handle_(q) {
   fresh_();
@@ -236,7 +239,7 @@ function handle_(q) {
   if (!Object.prototype.hasOwnProperty.call(WRITE, q.action)) return fail_('action', '알 수 없는 요청입니다.');
   return withLock_(function () {
     var r = WRITE[q.action](q, who.name);
-    if (r.ok) { r.rev = bump_(TOUCH[q.action]); r.g = groups_(); }
+    if (r.ok) { SpreadsheetApp.flush(); r.rev = bump_(TOUCH[q.action]); r.g = groups_(); }
     return r;
   });
 }
@@ -392,27 +395,61 @@ function log_(list) { append_(SH.LOG, list.map(function (x) { return [now_(), x.
 
 /* ---------- 불러오기 ---------- */
 
+/* 시트 탭 하나를 읽는 데 0.3초 이상 걸려서, 읽은 결과를 압축해 임시 저장소에 두고
+   그 뒤로 바뀌지 않았으면(번호가 같으면) 시트를 다시 읽지 않음. 실패해도 시트에서 읽으면 되므로 오류는 무시 */
+var STASH = { tasks: 6, meetings: 6, docs: 3, comments: 2, locks: 1, rules: 1, leaves: 1, config: 1, holidays: 1, alarms: 1 };
+function stash_(key, stamp, hard, make) {
+  if (!hard) {
+    try {
+      if (!MEMO.stash) {
+        var keys = [];
+        Object.keys(STASH).forEach(function (k) { for (var i = 0; i < STASH[k]; i++) keys.push('d:' + k + ':' + i); });
+        MEMO.stash = CacheService.getScriptCache().getAll(keys);
+      }
+      var head = MEMO.stash['d:' + key + ':0'], n = head ? Number(head.split('|')[1]) : 0, mark = stamp + '|' + n + '|', text = '';
+      for (var i = 0; i < n; i++) { var c = MEMO.stash['d:' + key + ':' + i]; if (!c || c.indexOf(mark) !== 0) { text = ''; break; } text += c.slice(mark.length); }
+      if (text) return JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(text), 'application/x-gzip')).getDataAsString('UTF-8'));
+    } catch (e) { /* 시트에서 읽음 */ }
+  }
+  var data = make();
+  try {
+    var z = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(data), 'text/plain')).getBytes()), size = 90000, parts = Math.ceil(z.length / size);
+    if (parts <= STASH[key]) {
+      var put = {};
+      for (var j = 0; j < parts; j++) put['d:' + key + ':' + j] = stamp + '|' + parts + '|' + z.slice(j * size, (j + 1) * size);
+      CacheService.getScriptCache().putAll(put, 21600);
+    }
+  } catch (e) { /* 임시 저장 없이 진행 */ }
+  return data;
+}
+/* 설정·공휴일은 시트에서 손으로 고치는 탭이라 10분마다 다시 읽음 */
+function tenMin_() { return 't' + Math.floor(Date.now() / 600000); }
+function conf_(hard) { return stash_('config', tenMin_(), hard, config_); }
+
 function load_(q, user) {
   ensureSheets_();
-  addRecurring_();
+  var g = groups_(), hard = q.hard === true;
+  addRecurring_(stash_('rules', g.rules, hard, rules_));
   /* 저장 중이던 행을 놓치지 않도록 다음 비교 시각은 1분 앞당겨 알려 줌 */
   var since = Utilities.formatDate(new Date(Date.now() - 60000), 'Asia/Seoul', "yyyy-MM-dd'T'HH:mm:ss'+09:00'");
-  var rev = rev_(), g = groups_(), old = !q.force && q.g ? q.g : null;
+  var rev = rev_(), old = !q.force && q.g ? q.g : null;
+  g = groups_();
   if (!q.force && q.rev !== undefined && Number(q.rev) === rev) return { ok: true, rev: rev, same: true };
   function need(k) { return !old || Number(old[k]) !== g[k]; }
+  function get(k, make) { return stash_(k, g[k], hard, make); }
   var r = { ok: true, rev: rev, g: g, since: since, recent: tail_(SH.LOG, 15).reverse().map(toLog_) };
   if (need('tasks')) {
-    var all = tasks_();
+    var all = get('tasks', tasks_);
     if (old && q.since) { r.taskIds = all.map(function (t) { return t.id; }); r.taskNew = all.filter(function (t) { return t.updatedAt >= q.since; }); }
     else r.tasks = all;
   }
-  if (need('locks')) r.locks = locks_();
-  if (need('rules')) r.rules = rules_();
-  if (need('leaves')) r.leaves = leaves_();
-  if (need('docs')) r.docs = docs_();
-  if (need('meetings')) r.meetings = meetings_();
-  if (need('comments')) r.comments = rows_(SH.COMMENT).filter(function (x) { return text_(x[0]); }).map(toComment_);
-  if (!old) { r.config = config_(); r.holidays = holidays_(); r.me = alarm_(user); }
+  if (need('locks')) r.locks = get('locks', locks_);
+  if (need('rules')) r.rules = get('rules', rules_);
+  if (need('leaves')) r.leaves = get('leaves', leaves_);
+  if (need('docs')) r.docs = get('docs', docs_);
+  if (need('meetings')) r.meetings = get('meetings', meetings_);
+  if (need('comments')) r.comments = get('comments', function () { return rows_(SH.COMMENT).filter(function (x) { return text_(x[0]); }).map(toComment_); });
+  if (!old) { r.config = conf_(hard); r.holidays = stash_('holidays', tenMin_(), hard, holidays_); r.me = get('alarms', alarms_)[user] || { email: '', on: false }; }
   return r;
 }
 function tail_(name, n) {
@@ -596,9 +633,9 @@ function removeRule_(q, user) {
 function pendingRule_(r) { return r.active && r.last < week_(today_()); }
 
 /* 그 주에 누군가 처음 접속할 때 이번 주 업무를 한 번만 등록 */
-function addRecurring_() {
-  if (!rules_().some(pendingRule_)) return;
-  withLock_(function () { if (makeRecurring_()) bump_(['tasks', 'rules']); return { ok: true }; });
+function addRecurring_(rules) {
+  if (!rules.some(pendingRule_)) return;
+  withLock_(function () { if (makeRecurring_()) SpreadsheetApp.flush(), bump_(['tasks', 'rules']); return { ok: true }; });
 }
 function makeRecurring_() {
   var w = week_(today_()), add = [], logs = [], locked = locks_()[w];
@@ -870,9 +907,10 @@ function fromMeeting_(n) {
 
 /* ---------- 아침 알림 메일 신청 (본인 것만 읽고 씀, 발송은 Jobs.gs) ---------- */
 
-function alarm_(user) {
-  var r = rows_(SH.ALARM).filter(function (x) { return text_(x[0]) === user; })[0];
-  return { email: r ? text_(r[1]) : '', on: r ? bool_(r[2]) : false };
+function alarms_() {
+  var o = {};
+  rows_(SH.ALARM).forEach(function (x) { if (text_(x[0])) o[text_(x[0])] = { email: text_(x[1]), on: bool_(x[2]) }; });
+  return o;
 }
 function saveAlarm_(q, user) {
   var m = clip_(q.email, 200), on = q.on === true;
