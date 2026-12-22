@@ -3,13 +3,13 @@
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const STATUS = ["시작 전", "진행 중", "완료", "취소"], DAYS = ["월", "화", "수", "목", "금", "토", "일"];
-const TABS = [["today", "오늘"], ["table", "업무 표"], ["board", "보드"], ["calendar", "캘린더"], ["report", "주간보고"], ["stats", "현황"]];
+const TABS = [["today", "오늘"], ["table", "업무 표"], ["board", "보드"], ["calendar", "캘린더"], ["meet", "회의록"], ["report", "주간보고"], ["stats", "현황"]];
 const url = String((window.HUB_CONFIG || {}).apiUrl || "").trim();
 const store = {
   get(k) { try { return localStorage.getItem("teamhub." + k) || ""; } catch (e) { return ""; } },
   set(k, v) { try { v ? localStorage.setItem("teamhub." + k, v) : localStorage.removeItem("teamhub." + k); } catch (e) {} }
 };
-const S = { tab: "today", token: store.get("token"), user: store.get("user"), demo: null, tasks: [], comments: [], locks: {}, rules: [], recent: [], leaves: [], holidays: {}, leaveOk: false, calMode: "all", year: "",
+const S = { tab: "today", token: store.get("token"), user: store.get("user"), demo: null, tasks: [], comments: [], locks: {}, rules: [], recent: [], leaves: [], holidays: {}, leaveOk: false, meetings: [], meetOk: false, mrev: undefined, mf: { q: "", company: "", who: "", sort: "new" }, calMode: "all", year: "",
   config: { members: [], alias: {}, categories: [], companies: [], types: [], calendar: "" }, rev: undefined, busy: new Set(),
   scope: "mine", group: "week", f: { q: "", who: "", status: "", category: "", company: "", week: "" }, month: "", gcal: false, period: "all", rep: { week: "", who: "", by: "company" } };
 
@@ -54,7 +54,12 @@ async function api(action, data = {}) {
     const r = await fetch(url, { method: "POST", body: JSON.stringify(q), signal: ac.signal, redirect: "follow" });
     if (!r.ok) throw 0;
     const j = JSON.parse(await r.text());
-    if (j.code === "auth") { S.token = ""; store.set("token", ""); gate(); }
+    if (j.code === "auth") {
+      store.set("token", "");
+      /* 쓰던 내용이 있으면 창을 닫지 않고 복사할 기회를 줌 */
+      if (dirty && dirty()) j.message = "로그인이 만료되었습니다. 입력한 내용을 복사해 둔 뒤 새로고침해 다시 로그인해 주세요.";
+      else { S.token = ""; gate(); }
+    }
     return j;
   } catch (e) {
     return { ok: false, code: "network", message: "구글 시트에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요." };
@@ -62,17 +67,18 @@ async function api(action, data = {}) {
 }
 function sync(text, err) { const e = $("#sync"); e.textContent = text; e.classList.toggle("err", !!err); }
 let loading = null, polls = 0;
-function load(force) {
+function load(force, full) {
   if (loading) return loading;
   loading = (async () => {
     if (force) sync("불러오는 중");
-    const r = await api("load", { rev: S.rev, force: !!force });
+    const r = await api("load", { rev: S.rev, force: !!force, mrev: full ? undefined : S.mrev });
     if (!r.ok) { sync("연결 안 됨 · 이전 내용 표시 중", true); if (force) toast(r.message, true); return false; }
     if (!r.same) {
       ["tasks", "comments", "locks", "rules", "recent", "config", "rev"].forEach(k => { S[k] = r[k]; });
+      if (Array.isArray(r.meetings)) { S.meetings = r.meetings; S.mrev = r.mrev; S.meetOk = true; }
       S.leaveOk = Array.isArray(r.leaves); S.leaves = r.leaves || []; S.holidays = r.holidays || {};
       filters();
-      if (!force && document.activeElement && document.activeElement.matches("#view select")) S.wait = true;
+      if (!force && document.activeElement && document.activeElement.matches("#view select, #view input")) S.wait = true;
       else if (S.tab !== "report") render();
     }
     sync(`${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준`);
@@ -118,7 +124,7 @@ function gate() {
 }
 async function enter() {
   $("#gate").innerHTML = `<div class="card gate"><p style="margin:0" role="status">업무를 불러오는 중입니다.</p></div>`;
-  S.rev = undefined;
+  S.rev = S.mrev = undefined;
   if (!await reload()) {
     if (S.token || S.demo) $("#gate").innerHTML = `<div class="card gate"><h1>불러오지 못했습니다</h1><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p><button class="btn main" data-act="retry">다시 시도</button></div>`;
     return;
@@ -168,11 +174,15 @@ function render() {
   $("#filters").hidden = S.tab !== "table" && S.tab !== "board";
   const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : "");
   S.wait = false;
+  const cur = $("#tabs [aria-current]"); if (cur && cur.offsetLeft + cur.offsetWidth > $("#tabs").clientWidth) $("#tabs").scrollLeft = cur.offsetLeft;
   $("#view").innerHTML = views[S.tab]();
   if (key && $("#view " + key)) $("#view " + key).focus({ preventScroll: true });
   if (S.tab === "report") fillReport();
 }
 const rowHtml = t => `<div class="row"><button class="t" data-open="${esc(t.id)}">${esc(t.title)}${nCm(t)}${lk(t)}<small>${esc([t.company, t.category, t.assignees.join(", ")].filter(Boolean).join(" · "))}</small></button>${dueTxt(t)}${stSel(t)}</div>`;
+const byTime = (a, b) => (a.start || "99").localeCompare(b.start || "99");
+const mst = m => `<span class="st" data-s="${esc(m.status)}">${esc(m.status)}</span>`;
+const meetRow = m => `<div class="row mr"><button class="t" data-meet="${esc(m.id)}">${esc(m.title)}<small>${esc([m.date === today() ? m.start : md(m.date), m.place, m.members.join(", ")].filter(Boolean).join(" · "))}</small></button>${mst(m)}</div>`;
 const leaveRow = l => `<div class="row lr"><button class="t" data-leave="${esc(l.id)}">${esc(l.name)} <span class="lv">${esc(kindOf(l))}</span><small>${span(l)}${l.start !== l.end ? ` · ${days(l)}일` : ""}</small></button></div>`;
 const section = (title, list, empty) => list.length || empty ? `<section class="card sec"><h2>${title} <span class="n">${list.length}</span></h2>${list.map(rowHtml).join("") || `<div class="empty">${empty}</div>`}</section>` : "";
 const feed = (list, title) => list.map(h => `<div>${title && h.title ? `<strong>${esc(h.title)}</strong>` : ""}<p>${esc(h.text)}</p><small>${esc(h.user)} · ${esc(when(h.at))}</small></div>`).join("");
@@ -182,12 +192,13 @@ const views = {
     const d = today(), w = weekOf(d), mine = S.tasks.filter(t => S.scope === "all" || t.assignees.includes(S.user));
     const lateL = mine.filter(late).sort(byDue), now = mine.filter(t => open(t) && t.due === d).sort(byDue);
     const rest = mine.filter(t => open(t) && !late(t) && t.due !== d && t.week === w).sort(byDue), done = mine.filter(t => t.status === "완료" && t.week === w).sort(byDue);
+    const mt = S.meetings.filter(m => m.date === d).sort(byTime), todo = S.meetings.filter(m => m.status !== "완료" && m.date < d && (S.scope === "all" || m.members.includes(S.user))).sort((a, b) => b.date.localeCompare(a.date));
     const next = mine.filter(t => open(t) && t.week === shiftWeek(w, 1) && !late(t)).sort(byDue);
     return `<div class="head"><div><h1>${+d.slice(5, 7)}월 ${+d.slice(8)}일 ${dow(d)}요일</h1><p>${weekFull(w)}</p></div><div class="seg"><button data-scope="mine" aria-pressed="${S.scope === "mine"}">내 업무</button><button data-scope="all" aria-pressed="${S.scope === "all"}">팀 전체</button></div></div>
     ${holiday(d) ? `<div class="msg info">오늘은 ${esc(holiday(d))}입니다.</div>` : ""}${awayOn(d).length ? `<div class="away"><strong>오늘 부재</strong>${awayOn(d).map(l => `<button data-leave="${esc(l.id)}">${esc(l.name)} <span>${esc(kindOf(l))}</span></button>`).join("")}</div>` : ""}
     <div class="kpis"><div class="${lateL.length ? "late" : ""}"><span>지연</span><b>${lateL.length}</b></div><div><span>오늘 마감</span><b>${now.length}</b></div><div><span>이번 주 남음</span><b>${rest.length}</b></div><div><span>이번 주 완료</span><b>${done.length}</b></div></div>
-    <div class="two"><div>${section("지연", lateL)}${section("오늘 마감", now, "오늘 마감인 업무가 없습니다.")}${section("이번 주 남은 업무", rest)}${section("다음 주 업무", next)}${section("이번 주 완료", done)}</div>
-    <div><section class="card sec"><h2>이번 주·다음 주 휴가<button class="btn ghost sm" style="margin-left:auto" data-act="newLeave">휴가 등록</button></h2>${awayIn(d, addDays(monday(w), 13)).map(leaveRow).join("") || `<div class="empty">예정된 휴가가 없습니다.</div>`}</section>
+    <div class="two"><div>${mt.length ? `<section class="card sec"><h2>오늘 회의 <span class="n">${mt.length}</span></h2>${mt.map(meetRow).join("")}</section>` : ""}${section("지연", lateL)}${section("오늘 마감", now, "오늘 마감인 업무가 없습니다.")}${section("이번 주 남은 업무", rest)}${section("다음 주 업무", next)}${section("이번 주 완료", done)}</div>
+    <div>${todo.length ? `<section class="card sec"><h2>정리 중인 회의록 <span class="n">${todo.length}</span></h2>${todo.slice(0, 5).map(meetRow).join("")}</section>` : ""}<section class="card sec"><h2>이번 주·다음 주 휴가<button class="btn ghost sm" style="margin-left:auto" data-act="newLeave">휴가 등록</button></h2>${awayIn(d, addDays(monday(w), 13)).map(leaveRow).join("") || `<div class="empty">예정된 휴가가 없습니다.</div>`}</section>
     <section class="card sec"><h2>최근 변경</h2><div class="feed">${feed(S.recent.slice(0, 8), true) || `<div class="empty">아직 변경 기록이 없습니다.</div>`}</div></section></div></div>`;
   },
   table() {
@@ -208,9 +219,14 @@ const views = {
     const nextM = addDays(m + "-28", 7).slice(0, 7), n = Math.ceil((utc(nextM + "-01") - utc(from)) / 864e5 / 7) * 7, by = {};
     S.tasks.forEach(t => { if (t.due) (by[t.due] ||= []).push(t); });
     const cal = S.config.calendar, okCal = /^https:\/\/calendar\.google\.com\/calendar\/(u\/\d+\/)?embed\?/.test(cal);
-    const head = `<div class="head"><h1>${S.gcal ? "팀 구글 캘린더" : `${m.slice(0, 4)}년 ${+m.slice(5)}월`}</h1><div class="top-act">${S.gcal ? "" : `<div class="seg">${[["all", "전체"], ["leave", "휴가만"], ["task", "업무만"]].map(([k, l]) => `<button data-cal="${k}" aria-pressed="${S.calMode === k}">${l}</button>`).join("")}</div><button class="btn main" data-act="newLeave">휴가 등록</button><button class="btn ghost" data-mon="-1">이전 달</button><button class="btn ghost" data-mon="0">오늘</button><button class="btn ghost" data-mon="1">다음 달</button>`}${okCal ? `<button class="btn ghost" data-act="gcal">${S.gcal ? "업무 마감" : "구글 캘린더"}</button>` : ""}</div></div>`;
+    const head = `<div class="head"><h1>${S.gcal ? "팀 구글 캘린더" : `${m.slice(0, 4)}년 ${+m.slice(5)}월`}</h1><div class="top-act">${S.gcal ? "" : `<div class="seg">${[["all", "전체"], ["leave", "휴가"], ["meet", "회의"], ["task", "업무"]].map(([k, l]) => `<button data-cal="${k}" aria-pressed="${S.calMode === k}">${l}</button>`).join("")}</div><button class="btn main" data-act="newLeave">휴가 등록</button><button class="btn ghost" data-mon="-1">이전 달</button><button class="btn ghost" data-mon="0">오늘</button><button class="btn ghost" data-mon="1">다음 달</button>`}${okCal ? `<button class="btn ghost" data-act="gcal">${S.gcal ? "업무 마감" : "구글 캘린더"}</button>` : ""}</div></div>`;
     if (S.gcal && okCal) return head + `<div class="card sec"><iframe class="gcal" src="${esc(cal)}" title="팀 구글 캘린더"></iframe></div>`;
-    return head + (S.calMode === "leave" ? `<section class="card sec"><h2>${+m.slice(5)}월 휴가</h2>${awayIn(first, addDays(nextM + "-01", -1)).map(leaveRow).join("") || `<div class="empty">등록된 휴가가 없습니다.</div>`}</section>` : "") + `<div class="card cal">${DAYS.map(x => `<div class="dw">${x}</div>`).join("")}${Array.from({ length: n }, (_, i) => { const d = addDays(from, i), l = S.calMode === "leave" ? [] : (by[d] || []).sort((a, b) => open(b) - open(a)), lv = S.calMode === "task" ? [] : awayOn(d); return `<div class="d${d.slice(0, 7) !== m ? " off" : ""}${d === today() ? " now" : ""}${holiday(d) || i % 7 === 6 ? " hol" : ""}"><span>${+d.slice(8)}</span>${holiday(d) ? `<em>${esc(holiday(d))}</em>` : ""}${lv.map(x => `<button class="chip lvc" data-leave="${esc(x.id)}" title="${esc(x.name + " " + kindOf(x))}">${esc(x.name)} ${esc(kindOf(x))}</button>`).join("")}${l.slice(0, 4).map(t => `<button class="chip" data-s="${esc(t.status)}" data-open="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</button>`).join("")}${l.length > 4 ? `<button class="chip" data-day="${d}">외 ${l.length - 4}건</button>` : ""}</div>`; }).join("")}</div>`;
+    return head + (S.calMode === "leave" ? `<section class="card sec"><h2>${+m.slice(5)}월 휴가</h2>${awayIn(first, addDays(nextM + "-01", -1)).map(leaveRow).join("") || `<div class="empty">등록된 휴가가 없습니다.</div>`}</section>` : "") + `<div class="card cal">${DAYS.map(x => `<div class="dw">${x}</div>`).join("")}${Array.from({ length: n }, (_, i) => { const d = addDays(from, i), l = S.calMode === "leave" || S.calMode === "meet" ? [] : (by[d] || []).sort((a, b) => open(b) - open(a)), lv = S.calMode === "task" || S.calMode === "meet" ? [] : awayOn(d), mt = S.calMode === "task" || S.calMode === "leave" ? [] : S.meetings.filter(x => x.date === d).sort(byTime); return `<div class="d${d.slice(0, 7) !== m ? " off" : ""}${d === today() ? " now" : ""}${holiday(d) || i % 7 === 6 ? " hol" : ""}"><span>${+d.slice(8)}</span>${holiday(d) ? `<em>${esc(holiday(d))}</em>` : ""}${lv.map(x => `<button class="chip lvc" data-leave="${esc(x.id)}" title="${esc(x.name + " " + kindOf(x))}">${esc(x.name)} ${esc(kindOf(x))}</button>`).join("")}${mt.map(x => `<button class="chip mtc" data-meet="${esc(x.id)}" title="${esc(x.title)}">${x.start ? esc(x.start) + " " : ""}${esc(x.title)}</button>`).join("")}${l.slice(0, 4).map(t => `<button class="chip" data-s="${esc(t.status)}" data-open="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</button>`).join("")}${l.length > 4 ? `<button class="chip" data-day="${d}">외 ${l.length - 4}건</button>` : ""}</div>`; }).join("")}</div>`;
+  },
+  meet() {
+    const f = S.mf, co = uniq(S.meetings.map(m => m.company)).sort((a, b) => a.localeCompare(b, "ko")), nt = /^https:\/\/([\w-]+\.)*notion\.(so|com|site)\//.test(S.config.notion || "") ? S.config.notion : "";
+    return `<div class="head"><div><h1>회의록</h1>${nt ? `<p>이전 회의록은 <a href="${esc(nt)}" target="_blank" rel="noopener noreferrer">노션 목록</a>에서 볼 수 있습니다.</p>` : ""}</div><button class="btn main" data-act="newMeet">회의록 쓰기</button></div>
+    <div class="filters"><input type="search" data-m="q" placeholder="회의명, 본문, 참석자 검색" aria-label="회의록 검색" value="${esc(f.q)}"><select data-m="company" aria-label="계열사">${options(co, f.company, "전체 계열사")}</select><select data-m="who" aria-label="참석자">${options(uniq(S.meetings.flatMap(m => m.members)), f.who, "전체 참석자")}</select><select data-m="sort" aria-label="보기">${[["new", "최신순"], ["old", "오래된순"], ["company", "계열사별"]].map(([v, l]) => `<option value="${v}"${v === f.sort ? " selected" : ""}>${l}</option>`).join("")}</select></div><div id="ml">${meetList()}</div>`;
   },
   report() {
     const r = S.rep; r.week ||= weekOf(today());
@@ -226,6 +242,16 @@ const views = {
   }
 };
 
+function meetList() {
+  const f = S.mf, q = f.q.trim().toLowerCase();
+  const l = S.meetings.filter(m => (!f.company || m.company === f.company) && (!f.who || m.members.includes(f.who)) && (!q || [m.title, m.company, m.place, m.members.join(" "), m.guests, m.body].join(" ").toLowerCase().includes(q)))
+    .sort((a, b) => (f.sort === "old" ? 1 : -1) * ((a.date + a.start).localeCompare(b.date + b.start)));
+  if (!l.length) return `<div class="card empty">${S.meetings.length ? "조건에 맞는 회의록이 없습니다." : `아직 회의록이 없습니다. 쓰던 회의록을 그대로 붙여 넣어도 됩니다.<br><br><button class="btn main" data-act="newMeet">첫 회의록 쓰기</button>`}</div>`;
+  const hit = m => { if (!q) return ""; const i = m.body.toLowerCase().indexOf(q); return i < 0 ? "" : `<small class="hit">…${esc(m.body.slice(Math.max(0, i - 25), i).replace(/\s+/g, " "))}<mark>${esc(m.body.slice(i, i + q.length))}</mark>${esc(m.body.slice(i + q.length, i + q.length + 45).replace(/\s+/g, " "))}…</small>`; };
+  const tb = x => `<table class="mt"><thead><tr><th>회의명</th><th style="width:11%">계열사</th><th style="width:12%">일시</th><th style="width:12%">장소</th><th style="width:15%">참석자</th><th style="width:13%">기타참석자</th><th style="width:88px">상태</th></tr></thead><tbody>${x.map(m => `<tr><td><button class="t" data-meet="${esc(m.id)}">${esc(m.title)}</button>${hit(m)}</td><td>${esc(m.company)}</td><td>${md(m.date)}(${dow(m.date)}) ${esc(m.start)}</td><td>${esc(m.place)}</td><td>${esc(m.members.join(", "))}</td><td class="last cut" title="${esc(m.guests)}">${esc(m.guests)}</td><td class="s">${mst(m)}</td></tr>`).join("")}</tbody></table>`;
+  const g = {}; l.forEach(m => (g[f.sort === "company" ? m.company || "계열사 미지정" : `${m.date.slice(0, 4)}년 ${+m.date.slice(5, 7)}월`] ||= []).push(m));
+  return Object.entries(g).map(([k, x]) => `<section class="card sec"><div class="sh">${esc(k)} <span class="n">${x.length}</span></div>${tb(x)}</section>`).join("");
+}
 function leaveStats() {
   const ys = uniq([today().slice(0, 4), ...S.leaves.flatMap(l => [l.start.slice(0, 4), l.end.slice(0, 4)])]).sort().reverse(), y = S.year ||= today().slice(0, 4), g = {};
   S.config.members.forEach(n => { g[n] = {}; });
@@ -243,10 +269,11 @@ function reportText() {
     else if (open(t) && t.week === nx) put(t, "c");
   });
   const line = ([t, note]) => { const x = [by === "who" ? t.company : t.assignees.join(", "), t.due && md(t.due), note].filter(Boolean).join(", "); return `  - ${t.title}${x ? ` (${x})` : ""}`; };
+  const mt = S.meetings.filter(m => weekOf(m.date) === w && (!who || m.members.includes(who))).sort((a, b) => a.date.localeCompare(b.date) || byTime(a, b));
   const lv = awayIn(monday(w), addDays(monday(nx), 6)).filter(l => !who || l.name === who);
   const order = by === "who" ? opts.who() : opts.company(), pos = k => { const i = order.indexOf(k); return i < 0 ? 999 : i; };
   const body = Object.keys(g).sort((a, b) => pos(a) - pos(b)).map(k => `■ ${k}\n` + [["a", "금주 완료"], ["b", "진행 중"], ["d", "금주 시작 전"], ["c", "차주 예정"]].filter(([x]) => g[k][x].length).map(([x, n]) => `○ ${n}\n${g[k][x].sort((p, q) => byDue(p[0], q[0])).map(line).join("\n")}`).join("\n")).join("\n\n");
-  return `[Team PR 주간보고] ${weekFull(w)}${who ? " - " + who : ""}\n\n${body || "해당 주차에 등록된 업무가 없습니다."}${lv.length ? `\n\n■ 휴가 일정\n${lv.map(l => `  - ${l.name} ${kindOf(l)} (${span(l)})`).join("\n")}` : ""}`;
+  return `[Team PR 주간보고] ${weekFull(w)}${who ? " - " + who : ""}\n\n${body || "해당 주차에 등록된 업무가 없습니다."}${mt.length ? `\n\n■ 주요 회의\n${mt.map(m => `  - ${m.title} (${md(m.date)})`).join("\n")}` : ""}${lv.length ? `\n\n■ 휴가 일정\n${lv.map(l => `  - ${l.name} ${kindOf(l)} (${span(l)})`).join("\n")}` : ""}`;
 }
 function fillReport() { $("#rep").value = reportText(); }
 
@@ -358,7 +385,7 @@ async function setStatus(id, status) {
 
 /* ---------- 관리 ---------- */
 const actions = {
-  refresh: () => load(true), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
+  refresh: () => load(true, true), newMeet: () => editMeet(), newLeave: () => editLeave(), newTask: () => editTask(), closeDlg,
   retry: () => enter(),
   async demo() { try { S.demo = await window.HubDemo.start(); S.keep = S.user; S.user = "팀원 A"; S.tab = "today"; enter(); } catch (e) { S.demo = null; toast(e.message, true); } },
   leaveDemo: () => location.reload(),
@@ -447,6 +474,132 @@ function editLeave(l) {
   };
 }
 
+/* ---------- 회의록 ---------- */
+const HEAD = { date: /^\s*(?:[*•·\-]\s*)?(?:Date|일시|날짜)\s*[::]\s*(.*)$/i, place: /^\s*(?:[*•·\-]\s*)?(?:Venue|장소|Location)\s*[::]\s*(.*)$/i, who: /^\s*(?:[*•·\-]\s*)?(?:Attendance|Attendees|참석자?)\s*[::]\s*(.*)$/i };
+const isSec = l => /^\s*\[[^\]]{1,30}\]\s*$/.test(l);
+function secOf(body, re) { const l = body.split("\n"), i = l.findIndex(x => isSec(x) && re.test(x)); if (i < 0) return ""; let j = i + 1; while (j < l.length && !isSec(l[j])) j++; return l.slice(i + 1, j).join("\n").replace(/^\s*\n/, "").trimEnd(); }
+const nextStep = b => secOf(b, /next\s*step|향후|후속|액션|action/i);
+const topPart = b => { const l = b.split("\n"), i = l.findIndex(isSec); return (i < 0 ? l : l.slice(0, i)).slice(0, 15); };
+function companyOf(t) {
+  const c = [...S.config.companies.map(x => [x, x]), ...(S.config.companyAlias || []).flatMap(a => a.names.map(n => [n, a.company]))].sort((a, b) => b[0].length - a[0].length), s = t.toLowerCase();
+  const f = c.find(([n]) => n.length > 1 && s.includes(n.toLowerCase())); return f ? f[1] : "";
+}
+/* 본문 위쪽의 Date / Venue / Attendance 줄을 읽음 */
+function readHead(body) {
+  const l = topPart(body), o = {}, get = k => { for (const x of l) { const m = x.match(HEAD[k]); if (m && m[1].trim()) return m[1].trim(); } return ""; };
+  const first = (l.find(x => x.trim()) || "").trim(); if (first && !Object.values(HEAD).some(r => r.test(first)) && !/^[*•·\-]/.test(first) && first.length < 120) o.title = first;
+  const d = get("date"); if (d) { const x = parseDate(d); if (x) o.date = x; const t = [...d.matchAll(/(오전|오후)?\s*(\d{1,2})\s*(?::\s*(\d{2})|시(?:\s*(\d{1,2})분)?)/g)].map(m => { let h = +m[2]; if (m[1] === "오후" && h < 12) h += 12; if (m[1] === "오전" && h === 12) h = 0; return h < 24 ? `${String(h).padStart(2, "0")}:${(m[3] || m[4] || "0").padStart(2, "0")}` : ""; }).filter(Boolean); if (t[0]) o.start = t[0]; if (t[1]) o.end = t[1]; }
+  const p = get("place"); if (p) o.place = p;
+  const w = get("who"); if (w) { const ps = w.split(/[,、]/).map(x => x.trim()).filter(Boolean), names = [...S.config.members.map(n => [n, n]), ...Object.entries(S.config.alias)]; o.members = []; const g = []; ps.forEach(x => { const m = names.find(([n]) => x.startsWith(n)); m ? o.members.push(m[1]) : g.push(x); }); o.members = uniq(o.members); o.guests = g.join(", "); }
+  const c = companyOf(o.title || ""); if (c) o.company = c;
+  return o;
+}
+const dateLine = m => m.date ? `${m.date.replace(/-/g, ".")}(${dow(m.date)})${m.start ? ` ${m.start}${m.end ? `~${m.end}` : ""}` : ""}` : "";
+const whoLine = m => [m.guests, m.members.join(", ")].filter(Boolean).join(", ");
+const TEMPLATE = "* Date: \n* Venue: \n* Attendance: \n\n[Agenda]\n1. \n\n[Details]\n1. \n\n[Next Step]\n* PR팀:\n  - \n\n[Remark]\n";
+const prevMeet = m => m.company && m.date ? S.meetings.filter(x => x.id !== m.id && x.company === m.company && (x.date + x.start) < (m.date + (m.start || "99"))).sort((a, b) => (b.date + b.start).localeCompare(a.date + a.start))[0] : null;
+function prevHtml(m) { const p = prevMeet(m); if (!p) return `<div class="empty">${m.company ? "같은 계열사의 이전 회의록이 없습니다." : "계열사를 고르면 지난 회의의 Next Step이 나옵니다."}</div>`; const n = nextStep(p.body); return `<p class="ph"><strong>${esc(p.title)}</strong><small>${md(p.date)}(${dow(p.date)})</small></p><div class="pre">${esc(n || "이 회의록에는 [Next Step] 내용이 없습니다.")}</div>`; }
+function fullText(m) { const has = topPart(m.body).some(l => HEAD.date.test(l) || HEAD.place.test(l)); const t = topPart(m.body).some(l => l.trim() === m.title) ? "" : m.title + "\n"; return has ? t + m.body : `${m.title}\n* Date: ${dateLine(m)}\n* Venue: ${m.place}\n* Attendance: ${whoLine(m)}\n\n${m.body}`; }
+function shortText(m) { const a = secOf(m.body, /agenda|안건/i), n = nextStep(m.body); return `${m.title}\n${dateLine(m)}${m.place ? " · " + m.place : ""}${a ? `\n\n[Agenda]\n${a}` : ""}${n ? `\n\n[Next Step]\n${n}` : ""}`; }
+async function copy(t, ok) { try { await navigator.clipboard.writeText(t); toast(ok); } catch (e) { const a = document.createElement("textarea"); a.value = t; ($("#dlg").open ? $("#dlg") : document.body).append(a); a.select(); const r = document.execCommand("copy"); a.remove(); toast(r ? ok : "복사하지 못했습니다. 내용을 직접 선택해 복사해 주세요.", !r); } }
+const bodyHtml = b => b.split("\n").map(l => isSec(l) ? `<b class="sx">${esc(l.trim())}</b>` : /^\s*\d+[.)]\s/.test(l) ? `<b>${esc(l)}</b>` : esc(l) || "&nbsp;").map(x => `<div>${x}</div>`).join("");
+
+function viewMeet(m, tab = "p") {
+  const info = [["계열사", m.company], ["일시", dateLine(m)], ["장소", m.place], ["참석자", m.members.join(", ")], ["기타참석자", m.guests]].filter(x => x[1]);
+  show(`${dh("회의록")}<div class="edit"><div class="db"><div class="mh"><h3>${esc(m.title)}</h3>${mst(m)}</div><dl class="inf">${info.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}${m.files.filter(Boolean).map((f, i) => `<dt>첨부 ${i + 1}</dt><dd><a href="${esc(f)}" target="_blank" rel="noopener noreferrer">${esc(f)}</a></dd>`).join("")}</dl><div class="pre body">${m.body ? bodyHtml(m.body) : "본문이 없습니다."}</div></div>
+  <aside class="side"><div class="seg" style="margin-bottom:8px"><button data-ms="p" aria-pressed="${tab === "p"}">지난 회의</button><button data-ms="h" aria-pressed="${tab === "h"}">변경 이력</button></div><div id="side"></div></aside></div>
+  <div class="df"><button class="btn txt" id="mdel">삭제</button><div><button class="btn ghost" id="mc1">전체 복사</button><button class="btn ghost" id="mc2">요약 복사</button><button class="btn ghost" id="mtask">업무로 등록</button><button class="btn main" id="medit">수정</button></div></div>`, true);
+  const sd = async k => { $$("[data-ms]").forEach(b => b.setAttribute("aria-pressed", b.dataset.ms === k)); const b = $("#side"); b.dataset.k = k; if (k === "p") { b.innerHTML = prevHtml(m); return; } b.innerHTML = `<div class="empty">불러오는 중</div>`; const r = await api("history", { id: m.id }); if (b.isConnected && b.dataset.k === "h") b.innerHTML = `<div class="feed">${r.ok ? feed(r.history) || `<div class="empty">변경 기록이 없습니다.</div>` : esc(r.message)}</div>`; };
+  $$("[data-ms]").forEach(b => b.onclick = () => sd(b.dataset.ms)); sd(tab);
+  $("#mc1").onclick = () => copy(fullText(m), "회의록 전체를 복사했습니다."); $("#mc2").onclick = () => copy(shortText(m), "안건과 Next Step을 복사했습니다.");
+  $("#medit").onclick = () => editMeet(m); $("#mtask").onclick = () => meetTasks(m);
+  $("#mdel").onclick = async () => { if (!await ask("이 회의록을 삭제할까요?", `'${m.title}'을 삭제합니다. 되돌릴 수 없습니다.`, "삭제", true)) return; const r = await api("removeMeeting", { id: m.id, version: m.version }); if (!r.ok) return toast(r.message, true); S.meetings = S.meetings.filter(x => x.id !== m.id); closeDlg(); render(); toast("회의록을 삭제했습니다."); reload(); };
+}
+function editMeet(m) {
+  if (!S.meetOk) return toast("구글 시트 연동 코드를 새 버전으로 바꾸면 회의록을 쓸 수 있습니다.", true);
+  const isNew = !m;
+  m = m ? { ...m } : { id: newId("m"), title: "", company: "", date: today(), start: "", end: "", place: "", members: S.config.members.includes(S.user) ? [S.user] : [], guests: "", status: "진행 중", body: TEMPLATE, files: ["", "", ""], version: 0 };
+  show(`${dh(isNew ? "회의록 쓰기" : "회의록 수정")}<div class="edit"><form class="db" id="mf"><div id="merr"></div>
+  <label class="f"><span>회의명</span><input class="inp" name="title" maxlength="300" placeholder="예: 계열사 정기미팅" value="${esc(m.title)}" required></label>
+  <div class="g4"><label class="f"><span>날짜</span><input class="inp" type="date" name="date" value="${esc(m.date)}" required></label><label class="f"><span>시작</span><input class="inp" type="time" name="start" value="${esc(m.start)}"></label><label class="f"><span>종료</span><input class="inp" type="time" name="end" value="${esc(m.end)}"></label><label class="f"><span>상태</span><select class="inp" name="status">${options(["시작 전", "진행 중", "완료"], m.status)}</select></label></div>
+  <div class="g2"><label class="f"><span>계열사</span><select class="inp" name="company">${options(uniq([...opts.company(), m.company]), m.company, "선택 안 함")}</select></label><label class="f"><span>장소</span><input class="inp" name="place" maxlength="200" value="${esc(m.place)}"></label></div>
+  <div class="lb">참석자</div>${ppl(m.members)}<label class="f"><span>기타참석자</span><input class="inp" name="guests" maxlength="1000" placeholder="예: 홍길동 부장, 김영희 과장" value="${esc(m.guests)}"></label>
+  <div class="f"><div class="lbr"><label class="lb" for="mbody">본문</label><button type="button" class="btn ghost sm" id="mread">본문에서 위 항목 채우기</button></div><textarea class="inp mb" id="mbody" name="body" spellcheck="false">${esc(m.body)}</textarea></div>
+  <div class="lb">첨부 링크</div>${m.files.map((f, i) => `<input class="inp" style="width:100%;margin-bottom:7px" type="url" name="file" placeholder="https://" aria-label="첨부 링크 ${i + 1}" value="${esc(f)}">`).join("")}</form>
+  <aside class="side"><div class="lb">지난 회의 Next Step</div><div id="mprev"></div></aside></div><div class="df"><div><button class="btn ghost" data-act="closeDlg">취소</button><button class="btn main" id="msave">저장</button></div></div>`, true);
+  const form = $("#mf"), E = form.elements, body = $("#mbody"), touched = new Set();
+  const read = () => { const f = new FormData(form), v = k => String(f.get(k) || "").trim(); return { id: m.id, version: m.version, title: v("title"), company: v("company"), date: v("date"), start: v("start"), end: v("end"), place: v("place"), members: f.getAll("who"), guests: v("guests"), status: v("status"), body: String(f.get("body")).replace(/\r\n/g, "\n").trimEnd(), files: f.getAll("file").map(x => x.trim()) }; };
+  const prev = () => { $("#mprev").innerHTML = prevHtml(read()); };
+  const auto = { date: isNew ? "" : dateLine(m), place: m.place, who: whoLine(m) };
+  /* 위 칸을 바꾸면 본문 머리글도 맞춤. 직접 고쳐 쓴 줄은 건드리지 않음 */
+  const pushHead = () => { const n = read(), now = { date: dateLine(n), place: n.place, who: whoLine(n) }, l = body.value.split("\n"), end = Math.max(0, l.findIndex(isSec)) || Math.min(15, l.length); let ch = false; Object.keys(now).forEach(k => { for (let i = 0; i < end; i++) { const x = l[i].match(HEAD[k]); if (x && (x[1].trim() === "" || x[1].trim() === auto[k]) && x[1].trim() !== now[k]) { l[i] = l[i].slice(0, l[i].length - x[1].length).trimEnd() + " " + now[k]; ch = true; } } auto[k] = now[k]; }); if (ch) body.value = l.join("\n"); };
+  const fill = all => {
+    const h = readHead(body.value), done = [], set = (k, lab, fn) => { if (h[k] === undefined || (!all && touched.has(k) && (k === "members" || E[k].value))) return; fn(h[k]); done.push(lab); };
+    set("title", "회의명", v => { E.title.value = v; }); set("date", "날짜", v => { E.date.value = v; }); set("start", "시간", v => { E.start.value = v; E.end.value = h.end || ""; }); set("place", "장소", v => { E.place.value = v; });
+    set("members", "참석자", v => { $$("[name=who]", form).forEach(c => { c.checked = v.includes(c.value); }); E.guests.value = h.guests; }); set("company", "계열사", v => { if (![...E.company.options].some(o => o.value === v)) E.company.add(new Option(v, v)); E.company.value = v; });
+    const n = read(); Object.assign(auto, { date: dateLine(n), place: n.place, who: whoLine(n) }); prev();
+    toast(done.length ? `본문을 읽어 채웠습니다: ${done.join(", ")}. 맞는지 확인해 주세요.` : "본문 위쪽에서 Date, Venue, Attendance를 찾지 못했습니다.", !done.length);
+  };
+  if (isNew) pushHead(); prev();
+  form.addEventListener("change", e => { const k = e.target.name; if (!k || k === "body" || k === "file") return; touched.add({ who: "members", guests: "members", end: "start" }[k] || k); pushHead(); prev(); });
+  body.addEventListener("paste", e => {
+    const t = (e.clipboardData || { getData: () => "" }).getData("text/plain").replace(/\r\n/g, "\n"); if (!Object.values(HEAD).some(r => topPart(t).some(l => r.test(l)))) return;
+    /* 회의록 전체를 붙여 넣으면 비어 있는 양식을 대신함 */
+    const blank = s => s.split("\n").filter(l => !Object.values(HEAD).some(r => r.test(l))).join("\n").replace(/\s/g, "");
+    if (isNew && blank(body.value) === blank(TEMPLATE)) { e.preventDefault(); body.select(); if (!document.execCommand("insertText", false, t)) body.value = t; body.scrollTop = 0; }
+    setTimeout(() => fill(false));
+  });
+  $("#mread").onclick = () => fill(true);
+  const begin = JSON.stringify(read()); dirty = () => JSON.stringify(read()) !== begin;
+  const err = h => { $("#merr").innerHTML = `<div class="msg" role="alert">${h}</div>`; $("#dlg").scrollTop = 0; };
+  const save = async () => {
+    const b = $("#msave"), n = read(); if (b.disabled) return;
+    if (!n.title) { err("회의명을 입력해 주세요."); return E.title.focus(); } if (!n.date) return err("회의 날짜를 입력해 주세요.");
+    if (n.files.some(f => f && !/^https?:\/\//i.test(f))) return err("첨부 링크는 https:// 로 시작하는 주소만 넣을 수 있습니다.");
+    b.disabled = true; b.textContent = "저장하는 중"; const r = await api("saveMeeting", { meeting: n }); if (!b.isConnected) return; b.disabled = false; b.textContent = "저장";
+    if (r.ok) { S.meetings = [...S.meetings.filter(x => x.id !== r.meeting.id), r.meeting]; dirty = null; render(); viewMeet(r.meeting); toast("회의록을 저장했습니다."); reload(); return; }
+    if (r.code !== "conflict") return err(esc(r.message));
+    err(`<strong>${esc(r.message)}</strong><br>덮어쓰면 먼저 저장된 내용이 사라집니다. 내 본문을 복사해 둔 뒤 최신 내용을 불러와 합치는 것이 안전합니다.<br><button type="button" class="btn ghost sm" id="mcp">내 본문 복사</button><button type="button" class="btn ghost sm" id="mth">최신 내용 불러오기</button><button type="button" class="btn red sm" id="mmi">내 내용으로 덮어쓰기</button>`);
+    $("#mcp").onclick = () => copy(n.body, "내 본문을 복사했습니다."); $("#mth").onclick = () => { S.meetings = [...S.meetings.filter(x => x.id !== r.meeting.id), r.meeting]; render(); editMeet(r.meeting); }; $("#mmi").onclick = () => { m.version = r.meeting.version; save(); };
+  };
+  $("#msave").onclick = save; form.onsubmit = e => { e.preventDefault(); save(); };
+  if (isNew) E.title.focus();
+}
+/* [Next Step] 의 할 일을 나눠 업무 후보로 만듦 */
+function stepItems(m, split) {
+  const out = []; let owner = "";
+  nextStep(m.body).split("\n").forEach(raw => {
+    let t = raw.trim(); if (!t) return; const b = t.match(/^([*•·○οo▪■\-–]|→)\s+(.*)$/); const star = b && /[*•■]/.test(b[1]); if (b) t = b[2].trim();
+    const head = t.replace(/\s*[::]\s*$/, "");
+    if ((/[::]$/.test(t) && head.length <= 25) || (!b && head.length <= 15 && !/[.,]/.test(head))) { owner = head; return; }
+    let who = owner; const ar = t.match(/^(.{1,20}?)\s*(?:→|->)\s*(.+)$/); if (ar) { who = ar[1].trim(); t = ar[2]; }
+    let person = ""; const pm = t.match(/^([^::,]{2,15})[::]\s*(.+)$/); if (pm && (/(님|이사|부장|차장|과장|대리|사원|팀장|실장|상무|전무|대표|주임|부회장|회장)$/.test(pm[1].trim()) || S.config.members.some(n => pm[1].includes(n)))) { person = pm[1].trim(); t = pm[2]; }
+    const parts = []; if (split) { let d = 0, c = ""; for (const ch of t) { if ("([".includes(ch)) d++; if (")]".includes(ch)) d = Math.max(0, d - 1); if (ch === "," && !d) { parts.push(c); c = ""; } else c += ch; } parts.push(c); } else parts.push(t);
+    parts.map(x => x.trim().replace(/\.$/, "")).filter(x => x.length > 1).forEach(x => {
+      const mem = S.config.members.find(n => (person || who).includes(n)) || "", dm = x.match(/(?:^|[^\d/.])(\d{1,2})\/(\d{1,2})(?!\d)/); let due = "";
+      if (dm) { const y = +m.date.slice(0, 4), mk = yy => parseDate(`${yy}-${dm[1]}-${dm[2]}`) || ""; due = mk(y); if (due && due < addDays(m.date, -120)) due = mk(y + 1); }
+      let h = 5381; for (const c of who + person + x) h = (Math.imul(h, 33) ^ c.charCodeAt(0)) >>> 0;
+      out.push({ id: `mt-${m.id}-${h.toString(36)}`, title: person && !mem ? `${x} (${person})` : x, owner: [who, person].filter(Boolean).join(" · "), mem, due, mine: !!mem || /PR\s*팀|홍보팀/i.test(who) });
+    });
+  });
+  return out;
+}
+function meetTasks(m) {
+  show(`${dh("Next Step을 업무로 등록")}<div class="db"><p style="margin-bottom:6px">PR팀 할 일만 먼저 체크했습니다. 본문에 날짜가 있으면 마감일에 채웠으니 맞는지 확인해 주세요.</p><label class="ck"><input type="checkbox" id="msp" checked><span>쉼표마다 나누기</span></label><div id="mts"></div></div><div class="df"><div><button class="btn ghost" id="mback">돌아가기</button><button class="btn main" id="mgo">등록</button></div></div>`, true);
+  const list = () => {
+    const it = stepItems(m, $("#msp").checked), have = new Set(S.tasks.map(t => t.id));
+    $("#mts").innerHTML = it.map((x, i) => have.has(x.id) ? `<div class="ti"><input type="checkbox" disabled aria-label="등록됨"><div class="tt">${esc(x.title)} <span class="cm">등록됨</span></div></div>` : `<div class="ti" data-i="${i}"><input type="checkbox" class="tc"${x.mine ? " checked" : ""} aria-label="${esc(x.title)} 선택"><input class="inp tt" maxlength="300" value="${esc(x.title)}" aria-label="업무명"><select class="inp tw" aria-label="담당자">${options(opts.who(), x.mem, "담당자 선택")}</select><input class="inp td" type="date" value="${esc(x.due)}" aria-label="마감일">${x.owner ? `<small>${esc(x.owner)}</small>` : ""}</div>`).join("") || `<div class="empty">[Next Step] 아래에서 할 일을 찾지 못했습니다.</div>`;
+    const cnt = () => { const n = $$(".tc:checked").length; $("#mgo").disabled = !n; $("#mgo").textContent = n ? `${n}건 등록` : "등록"; }; $("#mts").onchange = cnt; cnt();
+    $("#mgo").onclick = async () => {
+      const ts = $$(".ti[data-i]").filter(r => $(".tc", r).checked).map(r => { const x = it[+r.dataset.i], due = $(".td", r).value, w = $(".tw", r).value; return { id: x.id, title: $(".tt", r).value.trim(), assignees: w ? [w] : [], due, week: weekOf(due || today()), status: "시작 전", category: S.config.categories[0] || "", company: m.company, type: "", memo: `회의록: ${m.title} (${m.date})`, files: [] }; });
+      if (ts.some(t => !t.title)) return toast("업무명이 비어 있는 항목이 있습니다.", true);
+      $("#mgo").disabled = true; const r = await api("addTasks", { tasks: ts }); if (!r.ok) { $("#mgo").disabled = false; return toast(r.message, true); }
+      await reload(); viewMeet(m); toast(`업무 ${r.added}건을 등록했습니다.${r.blocked ? ` ${r.blocked}건은 주차가 잠겨 있어 등록하지 못했습니다.` : ""}`, !!r.blocked);
+    };
+  };
+  $("#msp").onchange = list; list(); $("#mback").onclick = () => viewMeet(m);
+}
+
 /* ---------- CSV 가져오기 ---------- */
 function parseCsv(s) {
   const rows = []; let r = [], c = "", q = false; s = s.replace(/^\uFEFF/, "");
@@ -514,6 +667,7 @@ document.addEventListener("click", async e => {
   else if (d.tab) { S.tab = d.tab; render(); window.scrollTo(0, 0); }
   else if (d.open) { const t = S.tasks.find(x => x.id === d.open); if (t) editTask(t); }
   else if (d.leave) { const l = S.leaves.find(x => x.id === d.leave); if (l) editLeave(l); }
+  else if (d.meet) { const m = S.meetings.find(x => x.id === d.meet); if (m) viewMeet(m); }
   else if (d.cal) { S.calMode = d.cal; render(); }
   else if (d.scope) { S.scope = d.scope; render(); }
   else if (d.period) { S.period = d.period; render(); }
@@ -527,11 +681,12 @@ document.addEventListener("change", e => {
   if (d.st) { if ($("#dlg").open) $("#dlg").close(); setStatus(d.st, e.target.value); }
   else if (d.f && d.f !== "q") { S.f[d.f] = e.target.value; render(); }
   else if (d.group !== undefined) { S.group = e.target.value; render(); }
+  else if (d.m && d.m !== "q") { S.mf[d.m] = e.target.value; $("#ml").innerHTML = meetList(); }
   else if (d.year !== undefined) { S.year = e.target.value; render(); }
   else if (d.r) { S.rep[d.r] = e.target.value; fillReport(); }
 });
-document.addEventListener("input", e => { if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
-document.addEventListener("focusout", () => setTimeout(() => { if (S.wait && !(document.activeElement && document.activeElement.matches("#view select"))) render(); }));
+document.addEventListener("input", e => { if (e.target.dataset.m === "q") { S.mf.q = e.target.value; $("#ml").innerHTML = meetList(); } if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
+document.addEventListener("focusout", () => setTimeout(() => { if (S.wait && !(document.activeElement && document.activeElement.matches("#view select, #view input"))) render(); }));
 let drag = "";
 document.addEventListener("dragstart", e => { const c = e.target.closest && e.target.closest(".tk"); if (c) { drag = c.dataset.id; e.dataTransfer.setData("text/plain", drag); } });
 document.addEventListener("dragover", e => { const c = e.target.closest(".col"); $$(".col.over").forEach(x => x !== c && x.classList.remove("over")); if (c && drag) { e.preventDefault(); c.classList.add("over"); } });

@@ -10,7 +10,7 @@
  * 비밀번호는 암호화된 값으로만 저장되고 시트에는 표시되지 않습니다.
  */
 
-var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', LEAVE: '휴가', HOLI: '공휴일', CONF: '설정' };
+var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', LEAVE: '휴가', HOLI: '공휴일', MEET: '회의록', CONF: '설정' };
 
 var COLS = {
   '업무': ['id', '업무명', '담당자', '마감일', '상태', '구분', '계열사', '종류', '주차', '잠금', '메모',
@@ -21,7 +21,9 @@ var COLS = {
   '반복업무': ['id', '업무명', '담당자', '요일', '구분', '계열사', '종류', '메모', '사용', '마지막등록주차'],
   '휴가': ['id', '이름', '종류', '시작일', '종료일', '사유', '버전', '등록자', '수정일시'],
   '공휴일': ['날짜', '이름'],
-  '설정': ['담당자', '노션 표기', '구분', '계열사', '종류', '구글캘린더 주소']
+  '회의록': ['id', '회의명', '계열사', '날짜', '시작', '종료', '장소', '참석자', '기타참석자', '상태', '본문', '첨부1', '첨부2', '첨부3',
+            '버전', '등록자', '수정자', '수정일시'],
+  '설정': ['담당자', '노션 표기', '구분', '계열사', '종류', '구글캘린더 주소', '노션 회의록 주소', '계열사 다른 표기']
 };
 
 var KEYS = ['id', 'title', 'assignees', 'due', 'status', 'category', 'company', 'type', 'week', 'locked', 'memo',
@@ -118,7 +120,8 @@ function doPost(e) {
 var WRITE = {
   save: save_, remove: remove_, setLock: setLock_, addComment: addComment_, removeComment: removeComment_,
   rollover: rollover_, importTasks: importTasks_, saveRule: saveRule_, removeRule: removeRule_,
-  saveLeave: saveLeave_, removeLeave: removeLeave_
+  saveLeave: saveLeave_, removeLeave: removeLeave_,
+  saveMeeting: saveMeeting_, removeMeeting: removeMeeting_, addTasks: addTasks_
 };
 
 function handle_(q) {
@@ -263,7 +266,10 @@ function load_(q) {
   var rev = rev_();
   if (!q.force && q.rev !== undefined && Number(q.rev) === rev) return { ok: true, rev: rev, same: true };
   var log = rows_(SH.LOG);
+  /* 회의록은 본문이 길어서 바뀌었을 때만 보냄 */
+  var mrev = Number(props_().getProperty('MREV') || 0), sameMeet = q.mrev !== undefined && Number(q.mrev) === mrev;
   return {
+    mrev: mrev, meetings: sameMeet ? undefined : meetings_(),
     ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(), leaves: leaves_(), holidays: holidays_(),
     comments: rows_(SH.COMMENT).filter(function (r) { return text_(r[0]); }).map(toComment_),
     recent: log.slice(-15).reverse().map(toLog_)
@@ -274,7 +280,9 @@ function config_() {
   function col(i) { return r.map(function (x) { return text_(x[i]).trim(); }).filter(String); }
   var alias = {};
   r.forEach(function (x) { if (text_(x[0]).trim() && text_(x[1]).trim()) alias[text_(x[1]).trim()] = text_(x[0]).trim(); });
-  return { members: col(0), alias: alias, categories: col(2), companies: col(3), types: col(4), calendar: col(5)[0] || '' };
+  return { members: col(0), alias: alias, categories: col(2), companies: col(3), types: col(4), calendar: col(5)[0] || '',
+    notion: col(6)[0] || '', companyAlias: r.filter(function (x) { return text_(x[3]).trim() && text_(x[7]).trim(); })
+      .map(function (x) { return { company: text_(x[3]).trim(), names: split_(x[7]) }; }) };
 }
 function toComment_(r) { return { id: text_(r[0]), taskId: text_(r[1]), user: text_(r[2]), text: text_(r[3]), at: text_(r[4]) }; }
 function toLog_(r) { return { at: text_(r[0]), user: text_(r[1]), taskId: text_(r[2]), title: text_(r[3]), text: text_(r[4]) }; }
@@ -517,4 +525,69 @@ function removeLeave_(q, user) {
   sheet_(SH.LEAVE).deleteRow(i + 2);
   log_([{ user: user, id: '', title: o.name + ' 휴가', text: o.kind + ' ' + period_(o) + ' 취소' }]);
   return { ok: true, id: o.id };
+}
+
+/* ---------- 회의록 ---------- */
+
+var BODY_MAX = 45000;
+function toMeeting_(r) {
+  return { id: text_(r[0]), title: text_(r[1]), company: text_(r[2]), date: text_(r[3]), start: time_(r[4]), end: time_(r[5]), place: text_(r[6]),
+           members: split_(r[7]), guests: text_(r[8]), status: text_(r[9]), body: text_(r[10]), files: [text_(r[11]), text_(r[12]), text_(r[13])],
+           version: Number(r[14] || 1), createdBy: text_(r[15]), updatedBy: text_(r[16]), updatedAt: text_(r[17]) };
+}
+function time_(v) { return v instanceof Date ? Utilities.formatDate(v, 'Asia/Seoul', 'HH:mm') : text_(v); }
+function meetings_() { return rows_(SH.MEET).filter(function (r) { return text_(r[0]); }).map(toMeeting_); }
+function bumpMeet_() { props_().setProperty('MREV', String(Number(props_().getProperty('MREV') || 0) + 1)); }
+
+function saveMeeting_(q, user) {
+  var x = q.meeting || {}, id = clip_(x.id, 80), body = String(x.body || '').replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  if (body.length > BODY_MAX) return fail_('input', '본문이 너무 깁니다(' + body.length + '자). ' + BODY_MAX + '자 아래로 줄이거나 두 건으로 나눠 주세요.');
+  function hm(v) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(v || '') ? v : ''; }
+  var files = (x.files || []).slice(0, 3).map(function (f) { return /^https?:\/\//i.test(String(f).trim()) ? clip_(f, 2000) : ''; });
+  while (files.length < 3) files.push('');
+  var n = { id: id, title: clip_(x.title, 300), company: clip_(x.company, 40), date: String(x.date || ''), start: hm(x.start), end: hm(x.end), place: clip_(x.place, 200),
+            members: (x.members || []).map(function (a) { return clip_(String(a).replace(/,/g, ' '), 40); }).filter(String).slice(0, 30), guests: clip_(x.guests, 1000),
+            status: ['시작 전', '진행 중', '완료'].indexOf(x.status) >= 0 ? x.status : '진행 중', body: body, files: files };
+  if (!id || !n.title) return fail_('input', '회의명을 입력해 주세요.');
+  if (!validDate_(n.date)) return fail_('input', '회의 날짜를 입력해 주세요.');
+  var i = findRow_(SH.MEET, id), old = i < 0 ? null : toMeeting_(rows_(SH.MEET)[i]), v = Number(x.version || 0);
+  if (!old && v > 0) return fail_('gone', '다른 팀원이 이미 삭제한 회의록입니다. 필요하면 내용을 복사해 새로 등록해 주세요.');
+  var L = { title: '회의명', company: '계열사', date: '날짜', start: '시작 시간', end: '종료 시간', place: '장소', members: '참석자', guests: '기타참석자', status: '상태', body: '본문', files: '첨부' };
+  var changed = old ? Object.keys(L).filter(function (k) { return String(old[k]) !== String(n[k]); }) : [];
+  if (old && !changed.length) return { ok: true, meeting: old };
+  if (old && v !== old.version) { var c = fail_('conflict', (old.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다.'); c.meeting = old; return c; }
+  n.version = old ? old.version + 1 : 1; n.createdBy = old ? old.createdBy : user; n.updatedBy = user; n.updatedAt = now_();
+  var row = [n.id, n.title, n.company, n.date, n.start, n.end, n.place, n.members.join(', '), n.guests, n.status, n.body, files[0], files[1], files[2],
+             n.version, n.createdBy, n.updatedBy, n.updatedAt];
+  if (old) rewrite_(SH.MEET, i, row); else append_(SH.MEET, [row]);
+  bumpMeet_();
+  log_([{ user: user, id: id, title: n.title, text: old ? '회의록 수정: ' + changed.map(function (k) { return L[k]; }).join(', ') : '회의록 등록' }]);
+  return { ok: true, meeting: n };
+}
+function removeMeeting_(q, user) {
+  var i = findRow_(SH.MEET, q.id);
+  if (i < 0) return { ok: true, id: q.id };
+  var o = toMeeting_(rows_(SH.MEET)[i]);
+  if (Number(q.version || 0) !== o.version) return fail_('conflict', (o.updatedBy || '다른 팀원') + '님이 먼저 수정했습니다. 내용을 다시 확인해 주세요.');
+  sheet_(SH.MEET).deleteRow(i + 2);
+  bumpMeet_();
+  log_([{ user: user, id: o.id, title: o.title, text: '회의록 삭제 (' + o.date + ')' }]);
+  return { ok: true, id: o.id };
+}
+/* 회의록의 할 일을 업무로 한 번에 등록. 같은 id 는 다시 등록하지 않음 */
+function addTasks_(q, user) {
+  var locks = locks_(), have = {}, add = [], logs = [], skipped = 0, blocked = [];
+  tasks_().forEach(function (t) { have[t.id] = 1; });
+  (q.tasks || []).slice(0, 100).forEach(function (x) {
+    var t = clean_(x), id = clip_(x.id, 80);
+    if (!t.title || !id || have[id]) { skipped++; return; }
+    if (locks[t.week]) { blocked.push(t.title); return; }
+    have[id] = 1;
+    t.id = id; t.version = 1; t.createdBy = user; t.updatedBy = user; t.updatedAt = now_();
+    add.push(fromTask_(t));
+    logs.push({ user: user, id: id, title: t.title, text: '회의록에서 업무 등록' });
+  });
+  append_(SH.TASK, add);
+  log_(logs);
+  return { ok: true, added: add.length, skipped: skipped, blocked: blocked.length };
 }

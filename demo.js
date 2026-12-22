@@ -29,7 +29,7 @@ window.HubDemo = (function () {
     api.ensureSheets_(); api.setPassword_("demo-demo");
     const w = api.week_(api.today_()), add = n => { const d = new Date(api.today_() + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
     const P = ["팀원 A", "팀원 B", "팀원 C"], C = ["그룹", "계열사 1", "계열사 2"], T = ["상시", "보고", "행사"], G = ["PR", "HR", "CSR"];
-    api.append_("설정", P.map((p, i) => [p, "", G[i], C[i], T[i], ""]));
+    api.append_("설정", P.map((p, i) => [p, "", G[i], C[i], T[i], "", "", ""]));
     const token = api.handle_({ action: "login", password: "demo-demo" }).token;
     const call = (action, x) => api.handle_(Object.assign({ action, token, user: "팀원 A" }, x));
     [["분기 보도자료 초안 검토", [0], 0, "진행 중", 0], ["사내 행사 사진 정리", [1], -2, "시작 전", 1], ["주간 정기미팅 안건 취합", [0, 2], 1, "시작 전", 0],
@@ -40,6 +40,8 @@ window.HubDemo = (function () {
     call("saveRule", { rule: { id: "demo", title: "[예시] 매주 정기미팅", assignees: P, day: 1, category: "PR", company: "그룹", type: "보고" } });
     const work = n => { let x = add(n); while (/[06]/.test(new Date(x + "T00:00:00Z").getUTCDay())) { const d = new Date(x + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 1); x = d.toISOString().slice(0, 10); } return x; };
     [["팀원 C", "연차", 0], ["팀원 B", "오후반차", 1], ["팀원 A", "대체휴가", 8], ["팀원 B", "연차", -12]].forEach(([name, kind, n], i) => call("saveLeave", { user: name, leave: { id: "dl" + i, name, kind, start: work(n), end: work(n) } }));
+    call("saveMeeting", { meeting: { id: "dm0", title: "계열사 1 정기미팅", company: "계열사 1", date: add(-7), start: "10:00", end: "11:00", place: "본사 회의실", members: ["팀원 A", "팀원 B"], guests: "홍길동 부장", status: "완료", body: "[Agenda]\n1. 분기 보도자료 일정\n\n[Next Step]\n* PR팀:\n  - 보도자료 초안 공유, 행사 사진 정리" } });
+    call("saveMeeting", { meeting: { id: "dm1", title: "계열사 1 정기미팅", company: "계열사 1", date: api.today_(), start: "10:00", end: "11:00", place: "본사 회의실", members: ["팀원 A", "팀원 C"], guests: "홍길동 부장", status: "진행 중", body: "[Agenda]\n1. 신년 행사 준비\n2. 인터뷰 진행 방향\n\n[Details]\n1. 신년 행사 준비\n  - 장소 후보 두 곳을 비교하기로 함\n\n[Next Step]\n* 계열사 1:\n  - 홍길동 부장님: 행사 예산안 전달\n* PR팀:\n  - 팀원 A: 인터뷰 질문지 작성, 장소 견적 비교\n\n[Remark]\n  - 차기 회의는 다음 달 첫째 주" } });
     return { token, call: async q => JSON.parse(JSON.stringify(api.handle_(q))), week: w };
   }
   return { start };
