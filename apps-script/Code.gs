@@ -10,7 +10,7 @@
  * 비밀번호는 암호화된 값으로만 저장되고 시트에는 표시되지 않습니다.
  */
 
-var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', CONF: '설정' };
+var SH = { TASK: '업무', COMMENT: '댓글', LOG: '이력', LOCK: '주차잠금', RULE: '반복업무', LEAVE: '휴가', HOLI: '공휴일', CONF: '설정' };
 
 var COLS = {
   '업무': ['id', '업무명', '담당자', '마감일', '상태', '구분', '계열사', '종류', '주차', '잠금', '메모',
@@ -19,12 +19,15 @@ var COLS = {
   '이력': ['일시', '작성자', '업무id', '업무명', '내용'],
   '주차잠금': ['주차', '잠금', '작성자', '일시'],
   '반복업무': ['id', '업무명', '담당자', '요일', '구분', '계열사', '종류', '메모', '사용', '마지막등록주차'],
+  '휴가': ['id', '이름', '종류', '시작일', '종료일', '사유', '버전', '등록자', '수정일시'],
+  '공휴일': ['날짜', '이름'],
   '설정': ['담당자', '노션 표기', '구분', '계열사', '종류', '구글캘린더 주소']
 };
 
 var KEYS = ['id', 'title', 'assignees', 'due', 'status', 'category', 'company', 'type', 'week', 'locked', 'memo',
             'file1', 'file2', 'file3', 'file4', 'version', 'createdBy', 'updatedBy', 'updatedAt'];
 var STATUS = ['시작 전', '진행 중', '완료', '취소'];
+var LEAVES = ['연차', '대체휴가', '오전반차', '오후반차', '기타사유'];
 var LABEL = { title: '업무명', assignees: '담당자', due: '마감일', status: '상태', category: '구분',
               company: '계열사', type: '종류', week: '주차', locked: '잠금', memo: '메모', files: '첨부' };
 var TOKEN_DAYS = 30;
@@ -114,7 +117,8 @@ function doPost(e) {
 
 var WRITE = {
   save: save_, remove: remove_, setLock: setLock_, addComment: addComment_, removeComment: removeComment_,
-  rollover: rollover_, importTasks: importTasks_, saveRule: saveRule_, removeRule: removeRule_
+  rollover: rollover_, importTasks: importTasks_, saveRule: saveRule_, removeRule: removeRule_,
+  saveLeave: saveLeave_, removeLeave: removeLeave_
 };
 
 function handle_(q) {
@@ -260,7 +264,7 @@ function load_(q) {
   if (!q.force && q.rev !== undefined && Number(q.rev) === rev) return { ok: true, rev: rev, same: true };
   var log = rows_(SH.LOG);
   return {
-    ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(),
+    ok: true, rev: rev, tasks: tasks_(), locks: locks_(), config: config_(), rules: rules_(), leaves: leaves_(), holidays: holidays_(),
     comments: rows_(SH.COMMENT).filter(function (r) { return text_(r[0]); }).map(toComment_),
     recent: log.slice(-15).reverse().map(toLog_)
   };
@@ -462,4 +466,55 @@ function makeRecurring_() {
   append_(SH.TASK, add);
   log_(logs);
   return add.length;
+}
+
+/* ---------- 휴가 ---------- */
+
+function toLeave_(r) {
+  return { id: text_(r[0]), name: text_(r[1]), kind: text_(r[2]), start: text_(r[3]), end: text_(r[4]) || text_(r[3]),
+           reason: text_(r[5]), version: Number(r[6] || 1), by: text_(r[7]), at: text_(r[8]) };
+}
+function leaves_() { return rows_(SH.LEAVE).filter(function (r) { return text_(r[0]) && validDate_(text_(r[3])); }).map(toLeave_); }
+/* 임시공휴일·회사 휴무일: '공휴일' 탭에 날짜(예: 2027-05-04)와 이름을 적으면 휴가 일수에서 제외 */
+function holidays_() {
+  var o = {};
+  rows_(SH.HOLI).forEach(function (r) { var d = text_(r[0]).trim(); if (validDate_(d)) o[d] = text_(r[1]).trim() || '휴무'; });
+  return o;
+}
+function validDate_(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(utc_(s)) && utc_(s).toISOString().slice(0, 10) === s; }
+function period_(x) { return x.start === x.end ? x.start : x.start + ' ~ ' + x.end; }
+
+function saveLeave_(q, user) {
+  var x = q.leave || {}, id = clip_(x.id, 80), half = /반차$/.test(x.kind || '');
+  var n = { name: clip_(x.name, 40), kind: x.kind, start: String(x.start || ''), end: half ? String(x.start || '') : String(x.end || x.start || ''),
+            reason: x.kind === '기타사유' ? clip_(x.reason, 100) : '' };
+  if (!id || !n.name) return fail_('input', '이름을 선택해 주세요.');
+  if (LEAVES.indexOf(n.kind) < 0) return fail_('input', '휴가 종류를 선택해 주세요.');
+  if (!validDate_(n.start) || !validDate_(n.end)) return fail_('input', '날짜를 입력해 주세요.');
+  if (n.end < n.start) return fail_('input', '종료일이 시작일보다 빠릅니다.');
+  if (utc_(n.end) - utc_(n.start) > 366 * 86400000) return fail_('input', '기간은 1년까지 등록할 수 있습니다.');
+  var all = leaves_(), i = findRow_(SH.LEAVE, id), old = i < 0 ? null : toLeave_(rows_(SH.LEAVE)[i]);
+  if (!old && Number(x.version || 0) > 0) return fail_('gone', '다른 팀원이 이미 삭제한 휴가입니다.');
+  if (old && Number(x.version || 0) !== old.version) {
+    /* 응답을 못 받아 다시 보낸 같은 내용이면 성공으로 처리 */
+    if (['name', 'kind', 'start', 'end', 'reason'].every(function (k) { return old[k] === n[k]; })) return { ok: true, leave: old };
+    return fail_('conflict', (old.by || '다른 팀원') + '님이 먼저 수정했습니다. 창을 닫고 다시 열어 주세요.');
+  }
+  var hit = all.filter(function (o) {
+    if (o.id === id || o.name !== n.name || o.start > n.end || o.end < n.start) return false;
+    return !(half && /반차$/.test(o.kind) && o.kind !== n.kind);
+  })[0];
+  if (hit) return fail_('overlap', n.name + '님은 이미 ' + period_(hit) + ' ' + hit.kind + ' 일정이 등록되어 있습니다.');
+  var ver = old ? old.version + 1 : 1, row = [id, n.name, n.kind, n.start, n.end, n.reason, ver, user, now_()];
+  if (old) rewrite_(SH.LEAVE, i, row); else append_(SH.LEAVE, [row]);
+  log_([{ user: user, id: '', title: n.name + ' 휴가', text: (old ? old.kind + ' ' + period_(old) + ' → ' : '') + n.kind + ' ' + period_(n) + (old ? ' 수정' : ' 등록') }]);
+  return { ok: true, leave: toLeave_(row) };
+}
+function removeLeave_(q, user) {
+  var i = findRow_(SH.LEAVE, q.id);
+  if (i < 0) return { ok: true, id: q.id };
+  var o = toLeave_(rows_(SH.LEAVE)[i]);
+  sheet_(SH.LEAVE).deleteRow(i + 2);
+  log_([{ user: user, id: '', title: o.name + ' 휴가', text: o.kind + ' ' + period_(o) + ' 취소' }]);
+  return { ok: true, id: o.id };
 }

@@ -38,6 +38,8 @@ window.HubDemo = (function () {
     ].forEach(([title, who, d, status, k], i) => call("save", { task: { id: "demo-" + i, title: "[예시] " + title, assignees: who.map(n => P[n]), due: add(d), week: api.week_(add(d)), status, category: G[k], company: C[k], type: T[k], memo: i ? "" : "체험용 예시 업무입니다." } }));
     call("addComment", { taskId: "demo-0", text: "초안 확인했습니다. 인용문만 보완하면 됩니다.", user: "팀원 B" });
     call("saveRule", { rule: { id: "demo", title: "[예시] 매주 정기미팅", assignees: P, day: 1, category: "PR", company: "그룹", type: "보고" } });
+    const work = n => { let x = add(n); while (/[06]/.test(new Date(x + "T00:00:00Z").getUTCDay())) { const d = new Date(x + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 1); x = d.toISOString().slice(0, 10); } return x; };
+    [["팀원 C", "연차", 0], ["팀원 B", "오후반차", 1], ["팀원 A", "대체휴가", 8], ["팀원 B", "연차", -12]].forEach(([name, kind, n], i) => call("saveLeave", { user: name, leave: { id: "dl" + i, name, kind, start: work(n), end: work(n) } }));
     return { token, call: async q => JSON.parse(JSON.stringify(api.handle_(q))), week: w };
   }
   return { start };
