@@ -93,7 +93,7 @@ function gate() {
   if (!url) {
     g.innerHTML = `<div class="card gate">${logo}<h1>Team PR 업무 협업툴</h1><p>구글 시트 연결을 준비하고 있습니다. 연결 전에는 예시 업무로 기능을 둘러볼 수 있습니다.</p><button class="btn main" data-act="demo">체험해 보기</button></div>`;
   } else if (!S.token) {
-    g.innerHTML = `<form class="card gate" id="login">${logo}<h1>Team PR 업무 협업툴</h1><p>팀 비밀번호를 입력해 주세요.</p><div id="lerr"></div><label class="f"><span>팀 비밀번호</span><input class="inp" type="password" id="pw" autocomplete="current-password" required></label><button class="btn main">들어가기</button><button type="button" class="btn ghost" data-act="demo">체험해 보기</button></form>`;
+    g.innerHTML = `<form class="card gate" id="login">${logo}<h1>Team PR 업무 협업툴</h1><p>팀 비밀번호를 입력해 주세요.</p><div id="lerr"></div><label class="f"><span>팀 비밀번호</span><input class="inp" type="password" id="pw" name="team-hub-code" autocomplete="new-password" required></label><button class="btn main">들어가기</button><button type="button" class="btn ghost" data-act="demo">체험해 보기</button></form>`;
     $("#pw").focus();
     $("#login").onsubmit = async e => {
       e.preventDefault(); const b = $("#login .main"); b.disabled = true; b.textContent = "확인하는 중";
