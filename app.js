@@ -172,7 +172,7 @@ function filtered() {
 function render() {
   $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-tab="${k}"${k === S.tab ? ' aria-current="page"' : ""}>${l}</button>`).join("");
   $("#filters").hidden = S.tab !== "table" && S.tab !== "board";
-  const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : "");
+  const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.mst ? `[data-mst="${CSS.escape(a.dataset.mst)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : "");
   S.wait = false;
   const cur = $("#tabs [aria-current]"); if (cur && cur.offsetLeft + cur.offsetWidth > $("#tabs").clientWidth) $("#tabs").scrollLeft = cur.offsetLeft;
   $("#view").innerHTML = views[S.tab]();
@@ -181,7 +181,7 @@ function render() {
 }
 const rowHtml = t => `<div class="row"><button class="t" data-open="${esc(t.id)}">${esc(t.title)}${nCm(t)}${lk(t)}<small>${esc([t.company, t.category, t.assignees.join(", ")].filter(Boolean).join(" · "))}</small></button>${dueTxt(t)}${stSel(t)}</div>`;
 const byTime = (a, b) => (a.start || "99").localeCompare(b.start || "99");
-const mst = m => `<span class="st" data-s="${esc(m.status)}">${esc(m.status)}</span>`;
+const mst = m => `<select class="st" data-s="${esc(m.status)}" data-mst="${esc(m.id)}" aria-label="${esc(m.title)} 상태"${S.busy.has(m.id) ? " disabled" : ""}>${options(["시작 전", "진행 중", "완료"], m.status)}</select>`;
 const meetRow = m => `<div class="row mr"><button class="t" data-meet="${esc(m.id)}">${esc(m.title)}<small>${esc([m.date === today() ? m.start : md(m.date), m.place, m.members.join(", ")].filter(Boolean).join(" · "))}</small></button>${mst(m)}</div>`;
 const leaveRow = l => `<div class="row lr"><button class="t" data-leave="${esc(l.id)}">${esc(l.name)} <span class="lv">${esc(kindOf(l))}</span><small>${span(l)}${l.start !== l.end ? ` · ${days(l)}일` : ""}</small></button></div>`;
 const section = (title, list, empty) => list.length || empty ? `<section class="card sec"><h2>${title} <span class="n">${list.length}</span></h2>${list.map(rowHtml).join("") || `<div class="empty">${empty}</div>`}</section>` : "";
@@ -515,6 +515,17 @@ function viewMeet(m, tab = "p") {
   $("#medit").onclick = () => editMeet(m); $("#mtask").onclick = () => meetTasks(m);
   $("#mdel").onclick = async () => { if (!await ask("이 회의록을 삭제할까요?", `'${m.title}'을 삭제합니다. 되돌릴 수 없습니다.`, "삭제", true)) return; const r = await api("removeMeeting", { id: m.id, version: m.version }); if (!r.ok) return toast(r.message, true); S.meetings = S.meetings.filter(x => x.id !== m.id); closeDlg(); render(); toast("회의록을 삭제했습니다."); reload(); };
 }
+async function setMeetStatus(id, status) {
+  const m = S.meetings.find(x => x.id === id), viewing = $("#dlg").open && !!$("#medit"); if (!m || m.status === status || S.busy.has(id)) return;
+  const put = x => { S.meetings = S.meetings.map(y => y.id === id ? x : y); }, show = () => { render(); const k = $("#dlg [data-ms][aria-pressed=true]"); if (viewing && $("#dlg").open && $("#medit")) viewMeet(S.meetings.find(x => x.id === id), k ? k.dataset.ms : "p"); };
+  S.busy.add(id); $$(`[data-mst="${CSS.escape(id)}"]`).forEach(e => { e.disabled = true; e.dataset.s = status; });
+  const r = await api("saveMeeting", { meeting: { ...m, status } });
+  S.busy.delete(id);
+  if (r.ok || r.meeting) put(r.meeting);
+  show();
+  toast(r.ok ? `회의록 상태를 '${status}'${status === "완료" ? "로" : "으로"} 바꿨습니다.` : r.code === "conflict" ? r.message + " 최신 내용을 확인한 뒤 다시 바꿔 주세요." : r.message, !r.ok);
+  reload();
+}
 function editMeet(m) {
   if (!S.meetOk) return toast("구글 시트 연동 코드를 새 버전으로 바꾸면 회의록을 쓸 수 있습니다.", true);
   const isNew = !m;
@@ -681,6 +692,7 @@ document.addEventListener("change", e => {
   if (d.st) { if ($("#dlg").open) $("#dlg").close(); setStatus(d.st, e.target.value); }
   else if (d.f && d.f !== "q") { S.f[d.f] = e.target.value; render(); }
   else if (d.group !== undefined) { S.group = e.target.value; render(); }
+  else if (d.mst) setMeetStatus(d.mst, e.target.value);
   else if (d.m && d.m !== "q") { S.mf[d.m] = e.target.value; $("#ml").innerHTML = meetList(); }
   else if (d.year !== undefined) { S.year = e.target.value; render(); }
   else if (d.r) { S.rep[d.r] = e.target.value; fillReport(); }
