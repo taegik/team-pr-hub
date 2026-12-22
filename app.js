@@ -80,7 +80,8 @@ function load(force, full) {
       if (Array.isArray(r.meetings)) { S.meetings = r.meetings; S.mrev = r.mrev; S.meetOk = true; }
       S.leaveOk = Array.isArray(r.leaves); S.leaves = r.leaves || []; S.holidays = r.holidays || {};
       filters();
-      if (!force && document.activeElement && document.activeElement.matches("#view select, #view input")) S.wait = true;
+      if (document.activeElement && document.activeElement.matches("#view input[type=search]")) { S.wait = true; lists(); }
+      else if (!force && document.activeElement && document.activeElement.matches("#view select, #view input")) S.wait = true;
       else if (S.tab !== "report") render();
     }
     sync(`${S.user || ""} · ${new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false })} 기준 ↻`);
@@ -181,7 +182,7 @@ function render() {
   $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-tab="${k}"${k === S.tab ? ' aria-current="page"' : ""}>${l}</button>`).join("");
   $("#filters").hidden = S.tab !== "table" && S.tab !== "board";
   $("#quick").hidden = !["today", "table", "board"].includes(S.tab); bulkBar();
-  const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.mst ? `[data-mst="${CSS.escape(a.dataset.mst)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : "");
+  const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.mst ? `[data-mst="${CSS.escape(a.dataset.mst)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : a.dataset.pick ? `[data-pick="${CSS.escape(a.dataset.pick)}"]` : "");
   S.wait = false;
   const cur = $("#tabs [aria-current]"); if (cur && cur.offsetLeft + cur.offsetWidth > $("#tabs").clientWidth) $("#tabs").scrollLeft = cur.offsetLeft;
   $("#view").innerHTML = views[S.tab]();
@@ -268,19 +269,24 @@ Object.assign(views, {
     return `<div class="head"><h1>프로젝트</h1><button class="btn main" data-new="projects">프로젝트 만들기</button></div>${l.length ? `<div class="pgrid">${l.map(p => { const [a, b] = progress(p.id), n = S.tasks.filter(t => t.project === p.id && late(t)).length; return `<button class="card pcard" data-proj="${esc(p.id)}"><span class="ptop"><strong>${esc(p.title)}</strong><span class="st" data-s="${esc(p.status)}">${esc(p.status)}</span></span><small>${esc([p.company, p.members.join(", ")].filter(Boolean).join(" · ") || "담당자 미지정")}</small><span class="pbar"><u style="width:${b ? a / b * 100 : 0}%"></u></span><small>${b ? `${Math.round(a / b * 100)}% (${a}/${b}건)` : "연결된 업무 없음"}${n ? ` · <b class="latec">지연 ${n}</b>` : ""}${p.end ? ` · ${md(p.end)}까지` : ""}</small></button>`; }).join("")}</div>` : `<div class="card empty">여러 주에 걸친 업무를 하나로 묶어 진행률을 볼 수 있습니다.<br><br><button class="btn main" data-new="projects">첫 프로젝트 만들기</button></div>`}`;
   },
   calls() {
-    const f = S.cf, q = f.q.trim().toLowerCase(), l = S.docs.calls.filter(c => (!f.company || c.company === f.company) && (!f.status || c.status === f.status) && (!q || [c.title, c.answer, c.caller, c.type, c.company].join(" ").toLowerCase().includes(q))).sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time)), g = {};
-    l.forEach(c => (g[c.date.slice(0, 7)] ||= []).push(c));
-    return `<div class="head"><div><h1>IR 문의</h1><p>답변할 문의 ${S.docs.calls.filter(c => c.status !== "완료").length}건</p></div><button class="btn main" data-new="calls">문의 기록</button></div><div class="filters"><input type="search" data-c="q" placeholder="문의, 답변 검색" aria-label="IR 문의 검색" value="${esc(f.q)}"><select data-c="company" aria-label="계열사">${options(uniq(S.docs.calls.map(c => c.company)), f.company, "전체 계열사")}</select><select data-c="status" aria-label="상태">${options(["답변 필요", "처리 중", "완료"], f.status, "전체 상태")}</select></div>` + (Object.entries(g).map(([m, x]) => `<section class="card sec"><div class="sh">${m.slice(0, 4)}년 ${+m.slice(5)}월 <span class="n">${x.length}</span></div>${x.map(c => `<div class="row cr"><button class="t" data-doc="calls" data-id="${esc(c.id)}">${esc(c.title)}<small>${esc([c.company, c.type, c.caller, c.members.join(", ")].filter(Boolean).join(" · "))}</small>${c.answer ? `<small class="an">답변: ${esc(c.answer.slice(0, 120))}${c.answer.length > 120 ? "…" : ""}</small>` : ""}</button><span class="due">${md(c.date)}(${dow(c.date)}) ${esc(c.time)}</span><span class="st" data-s="${c.status === "완료" ? "완료" : "진행 중"}">${esc(c.status)}</span></div>`).join("")}</section>`).join("") || `<div class="card empty">${S.docs.calls.length ? "조건에 맞는 문의가 없습니다." : "전화로 받은 문의와 답변을 기록해 두면 같은 질문에 바로 답할 수 있습니다."}</div>`);
+    const f = S.cf;
+    return `<div class="head"><div><h1>IR 문의</h1><p>답변할 문의 ${S.docs.calls.filter(c => c.status !== "완료").length}건</p></div><button class="btn main" data-new="calls">문의 기록</button></div><div class="filters"><input type="search" data-c="q" placeholder="문의, 답변 검색" aria-label="IR 문의 검색" value="${esc(f.q)}"><select data-c="company" aria-label="계열사">${options(uniq(S.docs.calls.map(c => c.company)), f.company, "전체 계열사")}</select><select data-c="status" aria-label="상태">${options(["답변 필요", "처리 중", "완료"], f.status, "전체 상태")}</select></div><div id="cl">${callList()}</div>`;
   },
   lib() {
     const g = {}; [...S.docs.links].sort((a, b) => a.title.localeCompare(b.title, "ko")).forEach(l => (g[l.group || "기타"] ||= []).push(l));
     return `<div class="head"><h1>자료실</h1><div class="top-act"><button class="btn ghost" data-new="roles">R&amp;R 추가</button><button class="btn main" data-new="links">링크 추가</button></div></div><div class="two lib"><div>${Object.entries(g).map(([k, x]) => `<section class="card sec"><h2>${esc(k)} <span class="n">${x.length}</span></h2>${x.map(l => `<div class="row lk"><a class="t" href="${/^https?:/i.test(l.link) ? esc(l.link) : "#"}" target="_blank" rel="noopener noreferrer">${esc(l.title)}${l.memo ? `<small>${esc(l.memo)}</small>` : ""}</a><button class="btn ghost sm" data-doc="links" data-id="${esc(l.id)}">수정</button></div>`).join("")}</section>`).join("") || `<div class="card empty">자주 쓰는 문서와 드라이브 폴더 주소를 모아 두세요.</div>`}</div><section class="card sec"><h2>R&amp;R</h2>${S.docs.roles.map(r => `<div class="role"><div class="lbr"><strong>${esc(r.title)}${r.part ? ` <span class="lv">${esc(r.part)}</span>` : ""}</strong><button class="btn ghost sm" data-doc="roles" data-id="${esc(r.id)}">수정</button></div><div class="pre">${esc(r.memo)}</div></div>`).join("") || `<div class="empty">팀원별 담당 업무를 적어 두세요.</div>`}</section></div>`;
   }
 });
+function callList() {
+  const f = S.cf, q = f.q.trim().toLowerCase(), l = S.docs.calls.filter(c => (!f.company || c.company === f.company) && (!f.status || c.status === f.status) && (!q || [c.title, c.answer, c.caller, c.type, c.company].join(" ").toLowerCase().includes(q))).sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time)), g = {};
+    l.forEach(c => (g[c.date.slice(0, 7)] ||= []).push(c));
+  return (Object.entries(g).map(([m, x]) => `<section class="card sec"><div class="sh">${m.slice(0, 4)}년 ${+m.slice(5)}월 <span class="n">${x.length}</span></div>${x.map(c => `<div class="row cr"><button class="t" data-doc="calls" data-id="${esc(c.id)}">${esc(c.title)}<small>${esc([c.company, c.type, c.caller, c.members.join(", ")].filter(Boolean).join(" · "))}</small>${c.answer ? `<small class="an">답변: ${esc(c.answer.slice(0, 120))}${c.answer.length > 120 ? "…" : ""}</small>` : ""}</button><span class="due">${md(c.date)}(${dow(c.date)}) ${esc(c.time)}</span><span class="st" data-s="${c.status === "완료" ? "완료" : "진행 중"}">${esc(c.status)}</span></div>`).join("")}</section>`).join("") || `<div class="card empty">${S.docs.calls.length ? "조건에 맞는 문의가 없습니다." : "전화로 받은 문의와 답변을 기록해 두면 같은 질문에 바로 답할 수 있습니다."}</div>`);
+}
 const progress = id => { const l = S.tasks.filter(t => t.project === id && t.status !== "취소"); return [l.filter(t => t.status === "완료").length, l.length]; };
 const eventsIn = (a, b) => S.docs.events.filter(e => e.start <= b && (e.end || e.start) >= a).sort((x, y) => x.start.localeCompare(y.start) || (x.time || "").localeCompare(y.time || ""));
 const evSpan = e => e.end && e.end !== e.start ? `${md(e.start)}~${md(e.end)}` : md(e.start) + (e.time ? " " + e.time : "");
 const evRow = e => `<div class="row lr"><button class="t" data-doc="events" data-id="${esc(e.id)}">${esc(e.title)}${e.kind ? ` <span class="lv">${esc(e.kind)}</span>` : ""}<small>${esc([evSpan(e), e.place, e.members.join(", ")].filter(Boolean).join(" · "))}</small></button></div>`;
+const lists = () => { if ($("#ml")) $("#ml").innerHTML = meetList(); if ($("#cl")) $("#cl").innerHTML = callList(); };
 function meetList() {
   const f = S.mf, q = f.q.trim().toLowerCase();
   const l = S.meetings.filter(m => (!f.company || m.company === f.company) && (!f.who || m.members.includes(f.who)) && (!q || [m.title, m.company, m.place, m.members.join(" "), m.guests, m.body].join(" ").toLowerCase().includes(q)))
@@ -888,7 +894,7 @@ document.addEventListener("change", e => {
   else if (d.year !== undefined) { S.year = e.target.value; render(); }
   else if (d.r) { S.rep[d.r] = e.target.value; fillReport(); }
 });
-document.addEventListener("input", e => { if (e.target.dataset.c === "q") { S.cf.q = e.target.value; const p = e.target.selectionStart; render(); const i = $("[data-c=q]"); i.focus(); i.setSelectionRange(p, p); } if (e.target.dataset.m === "q") { S.mf.q = e.target.value; $("#ml").innerHTML = meetList(); } if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
+document.addEventListener("input", e => { if (e.target.dataset.c === "q") { S.cf.q = e.target.value; $("#cl").innerHTML = callList(); } if (e.target.dataset.m === "q") { S.mf.q = e.target.value; $("#ml").innerHTML = meetList(); } if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
 document.addEventListener("focusout", () => setTimeout(() => { if (S.wait && !(document.activeElement && document.activeElement.matches("#view select, #view input"))) render(); }));
 let drag = "";
 document.addEventListener("dragstart", e => { const c = e.target.closest && e.target.closest(".tk"); if (c) { drag = c.dataset.id; e.dataTransfer.setData("text/plain", drag); } });
