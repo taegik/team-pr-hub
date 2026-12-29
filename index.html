@@ -8,7 +8,9 @@
 <title>Team PR 업무 협업툴</title>
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preload" as="style" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"></noscript>
 <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
@@ -38,9 +40,9 @@
 <dialog id="ask"></dialog>
 <div id="toasts" aria-live="polite"></div>
 <input type="file" id="csvFile" accept=".csv,text/csv" hidden>
-<script src="config.js?v=2"></script>
-<script src="holidays.js?v=1"></script>
-<script src="demo.js?v=6"></script>
-<script src="app.js?v=10"></script>
+<script defer src="config.js?v=2"></script>
+<script defer src="holidays.js?v=1"></script>
+<script defer src="demo.js?v=6"></script>
+<script defer src="app.js?v=11"></script>
 </body>
 </html>
