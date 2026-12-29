@@ -188,7 +188,9 @@ const opts = {
 const options = (list, cur, first, label = x => x) => (first != null ? `<option value="">${esc(first)}</option>` : "") + list.map(x => `<option value="${esc(x)}"${x === cur ? " selected" : ""}>${esc(label(x))}</option>`).join("");
 const stSel = t => `<select class="st" data-s="${esc(t.status)}" data-st="${esc(t.id)}" aria-label="${esc(t.title)} 상태"${locked(t) || S.busy.has(t.id) ? " disabled" : ""}>${options(STATUS, t.status)}</select>`;
 const dueTxt = t => t.due ? `<span class="due${late(t) ? " late" : ""}">${md(t.due)}(${dow(t.due)})${late(t) ? " 지연" : ""}</span>` : `<span class="due">마감일 없음</span>`;
-const nCm = t => { const n = S.comments.filter(c => c.taskId === t.id).length; return n ? ` <span class="cm">댓글 ${n}</span>` : ""; };
+let cmMap = null;
+function buildCmMap() { cmMap = new Map(); S.comments.forEach(c => cmMap.set(c.taskId, (cmMap.get(c.taskId) || 0) + 1)); }
+const nCm = t => { const n = cmMap ? (cmMap.get(t.id) || 0) : S.comments.filter(c => c.taskId === t.id).length; return n ? ` <span class="cm">댓글 ${n}</span>` : ""; };
 const lk = t => locked(t) ? ` <span class="lock">잠금</span>` : "";
 const byDue = (a, b) => (a.due || "9999").localeCompare(b.due || "9999") || a.title.localeCompare(b.title, "ko");
 
@@ -201,7 +203,7 @@ function filters() {
 }
 function filtered() {
   const f = S.f, q = f.q.trim().toLowerCase();
-  return S.tasks.filter(t => (!q || [projName(t.project), t.memo, t.assignees.join(" "), t.category, t.company, t.type].join(" ").toLowerCase().includes(q)) && (!f.who || t.assignees.includes(f.who)) && (!S.late || late(t)) && ["status", "category", "company", "week", "project"].every(k => !f[k] || t[k] === f[k]));
+  return S.tasks.filter(t => (!q || [t.title, projName(t.project), t.memo, t.assignees.join(" "), t.category, t.company, t.type].join(" ").toLowerCase().includes(q)) && (!f.who || t.assignees.includes(f.who)) && (!S.late || late(t)) && ["status", "category", "company", "week", "project"].every(k => !f[k] || t[k] === f[k]));
 }
 function render() {
   $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-tab="${k}"${k === S.tab ? ' aria-current="page"' : ""}>${l}</button>`).join("");
@@ -210,6 +212,7 @@ function render() {
   const a = document.activeElement, key = a && $("#view").contains(a) && (a.dataset.st ? `[data-st="${CSS.escape(a.dataset.st)}"]` : a.dataset.mst ? `[data-mst="${CSS.escape(a.dataset.mst)}"]` : a.dataset.open ? `[data-open="${CSS.escape(a.dataset.open)}"]` : a.dataset.group !== undefined ? "[data-group]" : a.dataset.pick ? `[data-pick="${CSS.escape(a.dataset.pick)}"]` : "");
   S.wait = false;
   const cur = $("#tabs [aria-current]"); if (cur && cur.offsetLeft + cur.offsetWidth > $("#tabs").clientWidth) $("#tabs").scrollLeft = cur.offsetLeft;
+  buildCmMap();
   $("#view").innerHTML = views[S.tab]();
   if (key && $("#view " + key)) $("#view " + key).focus({ preventScroll: true });
   if (S.tab === "report") fillReport();
@@ -932,7 +935,8 @@ document.addEventListener("change", e => {
   else if (d.year !== undefined) { S.year = e.target.value; render(); }
   else if (d.r) { S.rep[d.r] = e.target.value; fillReport(); }
 });
-document.addEventListener("input", e => { if (e.target.dataset.c === "q") { S.cf.q = e.target.value; $("#cl").innerHTML = callList(); } if (e.target.dataset.m === "q") { S.mf.q = e.target.value; $("#ml").innerHTML = meetList(); } if (e.target.dataset.f === "q") { S.f.q = e.target.value; render(); } });
+let searchTimer = null;
+document.addEventListener("input", e => { if (e.target.dataset.c === "q") { S.cf.q = e.target.value; $("#cl").innerHTML = callList(); } if (e.target.dataset.m === "q") { S.mf.q = e.target.value; $("#ml").innerHTML = meetList(); } if (e.target.dataset.f === "q") { S.f.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(() => render(), 120); } });
 document.addEventListener("focusout", () => setTimeout(() => { if (S.wait && !(document.activeElement && document.activeElement.matches("#view select, #view input"))) render(); }));
 let drag = "";
 document.addEventListener("dragstart", e => { const c = e.target.closest && e.target.closest(".tk"); if (c) { drag = c.dataset.id; e.dataTransfer.setData("text/plain", drag); } });

@@ -397,7 +397,7 @@ function log_(list) { append_(SH.LOG, list.map(function (x) { return [now_(), x.
 
 /* 시트 탭 하나를 읽는 데 0.3초 이상 걸려서, 읽은 결과를 압축해 임시 저장소에 두고
    그 뒤로 바뀌지 않았으면(번호가 같으면) 시트를 다시 읽지 않음. 실패해도 시트에서 읽으면 되므로 오류는 무시 */
-var STASH = { tasks: 6, meetings: 6, docs: 3, comments: 2, locks: 1, rules: 1, leaves: 1, config: 1, holidays: 1, alarms: 1 };
+var STASH = { tasks: 6, meetings: 6, docs: 3, comments: 2, locks: 1, rules: 1, leaves: 1, config: 1, holidays: 1, alarms: 1, recent: 1 };
 function stash_(key, stamp, hard, make) {
   if (!hard) {
     try {
@@ -437,7 +437,7 @@ function load_(q, user) {
   if (!q.force && q.rev !== undefined && Number(q.rev) === rev) return { ok: true, rev: rev, same: true };
   function need(k) { return !old || Number(old[k]) !== g[k]; }
   function get(k, make) { return stash_(k, g[k], hard, make); }
-  var r = { ok: true, rev: rev, g: g, since: since, recent: tail_(SH.LOG, 15).reverse().map(toLog_) };
+  var r = { ok: true, rev: rev, g: g, since: since, recent: stash_('recent', rev, hard, function () { return tail_(SH.LOG, 15).reverse().map(toLog_); }) };
   if (need('tasks')) {
     var all = get('tasks', tasks_);
     if (old && q.since) { r.taskIds = all.map(function (t) { return t.id; }); r.taskNew = all.filter(function (t) { return t.updatedAt >= q.since; }); }
